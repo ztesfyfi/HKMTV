@@ -1,0 +1,147 @@
+import ipaddress, json, os, re, socket, sqlite3, time
+from datetime import datetime, timezone
+from urllib.parse import urlparse, urljoin
+import httpx
+
+DB_PATH = os.getenv("DATABASE_PATH", "/data/hkmtv.db")
+TIMEOUT = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "12"))
+MAX_FEED_BYTES = 8 * 1024 * 1024
+REGIONS = {"香港", "澳门", "台湾"}
+
+def _db():
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    return c
+
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+def _public_host(host):
+    try:
+        ip = ipaddress.ip_address(host)
+        if not ip.is_global:
+            raise ValueError("禁止访问非公网地址")
+        return
+    except ValueError as exc:
+        if "禁止访问" in str(exc):
+            raise
+    try:
+        records = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        raise ValueError("域名解析失败")
+    ips = {r[4][0] for r in records}
+    if not ips or any(not ipaddress.ip_address(x).is_global for x in ips):
+        raise ValueError("来源域名解析到非公网地址")
+
+def validate_feed_url(url):
+    p = urlparse(url)
+    if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
+        raise ValueError("来源只允许不含账号密码的 HTTP/HTTPS URL")
+    _public_host(p.hostname)
+    return url
+
+def _region(info, name):
+    text = (info + " " + name).lower()
+    if re.search(r"香港|hong\s*kong|\bhk\b|tvg-country=\"?hk", text):
+        return "香港"
+    if re.search(r"澳门|澳門|macau|macao|\bmo\b|tvg-country=\"?mo", text):
+        return "澳门"
+    if re.search(r"台湾|臺灣|taiwan|\btw\b|tvg-country=\"?tw", text):
+        return "台湾"
+    return None
+
+def parse_m3u(text, only_region=None):
+    entries, info, name = [], "", ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF"):
+            info = line
+            name = line.split(",", 1)[1].strip() if "," in line else ""
+        elif not line.startswith("#") and line.startswith(("http://", "https://")):
+            region = _region(info, name)
+            if region and (not only_region or region == only_region):
+                p = urlparse(line)
+                if p.scheme in ("http", "https") and p.hostname and p.path.lower().endswith((".m3u8", ".m3u")):
+                    logo = re.search(r'tvg-logo="([^"]*)"', info)
+                    entries.append({"name": (name or p.hostname)[:80], "region": region,
+                                    "url": line, "logo": logo.group(1)[:2048] if logo else ""})
+            info, name = "", ""
+    # Deduplicate by stream URL while preserving the first channel metadata.
+    unique = {}
+    for item in entries:
+        unique.setdefault(item["url"], item)
+    return list(unique.values())
+
+def init_collector_db():
+    with _db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS collection_feeds(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL UNIQUE,
+            region TEXT NOT NULL DEFAULT '全部', enabled INTEGER NOT NULL DEFAULT 1,
+            last_run TEXT DEFAULT '', last_count INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT DEFAULT '', created_at TEXT NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS collected_candidates(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, region TEXT NOT NULL,
+            url TEXT NOT NULL UNIQUE, logo TEXT DEFAULT '', feed_id INTEGER,
+            status TEXT NOT NULL DEFAULT '待审核', created_at TEXT NOT NULL,
+            FOREIGN KEY(feed_id) REFERENCES collection_feeds(id))""")
+
+async def _fetch_feed(url):
+    current = validate_feed_url(url)
+    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False) as client:
+        for _ in range(4):
+            validate_feed_url(current)
+            async with client.stream("GET", current, headers={"User-Agent": "HKMTV-Collector/1.0", "Accept": "application/x-mpegURL,text/plain,*/*"}) as r:
+                if r.status_code in (301, 302, 303, 307, 308):
+                    loc = r.headers.get("location")
+                    if not loc:
+                        raise ValueError("来源重定向缺少 Location")
+                    current = urljoin(current, loc)
+                    continue
+                r.raise_for_status()
+                chunks, total = [], 0
+                async for chunk in r.aiter_bytes():
+                    total += len(chunk)
+                    if total > MAX_FEED_BYTES:
+                        raise ValueError("来源列表超过 8MB 限制")
+                    chunks.append(chunk)
+                return b"".join(chunks).decode("utf-8-sig", errors="replace")
+    raise ValueError("来源重定向次数过多")
+
+async def collect_feed(feed_id):
+    with _db() as c:
+        feed = c.execute("SELECT * FROM collection_feeds WHERE id=? AND enabled=1", (feed_id,)).fetchone()
+    if not feed:
+        return {"feed_id": feed_id, "added": 0, "error": "来源不存在或已停用"}
+    try:
+        text = await _fetch_feed(feed["url"])
+        items = parse_m3u(text, None if feed["region"] == "全部" else feed["region"])
+        added = 0
+        with _db() as c:
+            for item in items:
+                try:
+                    _public_host(urlparse(item["url"]).hostname)
+                    cur = c.execute("""INSERT OR IGNORE INTO collected_candidates
+                        (name,region,url,logo,feed_id,status,created_at) VALUES(?,?,?,?,?,'待审核',?)""",
+                        (item["name"], item["region"], item["url"], item["logo"], feed_id, _now()))
+                    added += max(cur.rowcount, 0)
+                except (ValueError, TypeError):
+                    continue
+            c.execute("UPDATE collection_feeds SET last_run=?,last_count=?,last_error='' WHERE id=?",
+                      (_now(), added, feed_id))
+        return {"feed_id": feed_id, "found": len(items), "added": added}
+    except Exception as exc:
+        message = str(exc)[:500]
+        with _db() as c:
+            c.execute("UPDATE collection_feeds SET last_run=?,last_count=0,last_error=? WHERE id=?",
+                      (_now(), message, feed_id))
+        return {"feed_id": feed_id, "added": 0, "error": message}
+
+async def collect_all():
+    with _db() as c:
+        ids = [r[0] for r in c.execute("SELECT id FROM collection_feeds WHERE enabled=1").fetchall()]
+    results = []
+    for feed_id in ids:
+        results.append(await collect_feed(feed_id))
+    return {"feeds": len(results), "added": sum(x.get("added", 0) for x in results), "results": results}
