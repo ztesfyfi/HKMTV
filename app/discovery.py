@@ -13,10 +13,10 @@ QUERIES = [
 
 def _region(text):
     t = text.lower()
-    if re.search(r"香港|hong.?kong|\\bhk\\b", t): return "香港"
-    if re.search(r"澳门|澳門|macau|macao|\\bmo\\b", t): return "澳门"
-    if re.search(r"台湾|臺灣|taiwan|\\btw\\b", t): return "台湾"
-    if re.search(r"中国大陆|中國大陸|china|\\bcn\\b", t): return "中国大陆"
+    if re.search(r"香港|hong.?kong|\bhk\b", t): return "香港"
+    if re.search(r"澳门|澳門|macau|macao|\bmo\b", t): return "澳门"
+    if re.search(r"台湾|臺灣|taiwan|\btw\b", t): return "台湾"
+    if re.search(r"中国大陆|中國大陸|china|\bcn\b", t): return "中国大陆"
     return "全部"
 
 def _search_links(page):
