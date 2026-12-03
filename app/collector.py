@@ -192,6 +192,10 @@ async def collect_feed(feed_id):
                         (item["name"], item["region"], item["url"], item["logo"], feed_id, _now()))
                     if cur.rowcount:
                         added += 1
+                    else:
+                        retry = c.execute("UPDATE collected_candidates SET status='待检测',feed_id=? WHERE url=? AND status='检测失败'",(feed_id,item["url"]))
+                        if retry.rowcount:
+                            added += 1
                 except (ValueError, TypeError):
                     continue
             c.execute("UPDATE collection_feeds SET last_run=?,last_count=?,last_error='' WHERE id=?",
