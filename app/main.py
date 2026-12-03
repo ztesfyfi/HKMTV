@@ -1,4 +1,4 @@
-import asyncio, base64, ipaddress, json, os, re, socket, sqlite3, time
+import asyncio, base64, hashlib, hmac, ipaddress, json, os, re, socket, sqlite3, time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
@@ -114,7 +114,9 @@ async def check_one(sid):
         return {"id":sid,"status":"不可用","error":msg}
 
 def enc(url): return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
-def proxy_url(sid,url): return "/proxy/"+str(sid)+"?u="+enc(url)
+def proxy_url(sid,url):
+    sig=hmac.new(ADMIN_TOKEN.encode(),(str(sid)+"|"+url).encode(),hashlib.sha256).hexdigest()
+    return "/proxy/"+str(sid)+"?u="+enc(url)+"&sig="+sig
 def rewrite_playlist(txt,sid,base,hosts):
     out=[]
     for line in txt.splitlines():
@@ -141,7 +143,8 @@ def health(): return {"ok":True,"service":"HKMTV"}
 @app.get("/",response_class=HTMLResponse)
 def home(): return HTML
 @app.get("/api/sources")
-def list_sources():
+def list_sources(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
     with db() as c: rows=c.execute("SELECT * FROM sources ORDER BY region,name").fetchall()
     return [row_dict(r) for r in rows]
 @app.post("/api/sources")
@@ -180,19 +183,51 @@ def playlist(mode:str=Query(default="direct",pattern="^(direct|proxy)$")):
         lines.append('#EXTINF:-1 tvg-name="'+s["name"]+'"'+logo+' group-title="'+s["region"]+'",'+s["name"])
         lines.append(proxy_url(s["id"],s["url"]) if mode=="proxy" else s["url"])
     return "\n".join(lines)+"\n"
+async def stream_response(target,hosts,headers):
+    client=httpx.AsyncClient(timeout=TIMEOUT,follow_redirects=False,trust_env=False)
+    current=target
+    try:
+        for _ in range(5):
+            validate_url(current,hosts)
+            req=client.build_request("GET",current,headers=headers)
+            r=await client.send(req,stream=True)
+            if r.status_code in (301,302,303,307,308):
+                loc=r.headers.get("location"); await r.aclose()
+                if not loc: raise ValueError("上游重定向缺少 Location")
+                current=urljoin(current,loc); continue
+            if r.status_code>=400:
+                status=r.status_code; await r.aclose()
+                raise ValueError("上游返回 HTTP "+str(status))
+            async def body():
+                try:
+                    async for chunk in r.aiter_bytes(): yield chunk
+                finally:
+                    await r.aclose(); await client.aclose()
+            return StreamingResponse(body(),status_code=r.status_code,
+                media_type=r.headers.get("content-type","application/octet-stream"),
+                headers={"Cache-Control":"no-store","Accept-Ranges":r.headers.get("accept-ranges","none")})
+        raise ValueError("上游重定向次数过多")
+    except Exception:
+        await client.aclose()
+        raise
+
 @app.get("/proxy/{sid}")
-async def proxy(sid:int,u:str|None=None):
+async def proxy(sid:int,u:str,sig:str):
     s=get_source(sid)
     if not s["enabled"]: raise HTTPException(403,"频道已停用")
     try:
-        target=base64.urlsafe_b64decode(u+"="*(-len(u)%4)).decode() if u else s["url"]
+        target=base64.urlsafe_b64decode(u+"="*(-len(u)%4)).decode()
+        expected=hmac.new(ADMIN_TOKEN.encode(),(str(sid)+"|"+target).encode(),hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig,expected): raise ValueError("代理签名无效")
         hosts=set(s["allowed_hosts"]); validate_url(target,hosts)
-        data,h,final_url,status=await upstream_bytes(target,hosts,headers_for(s))
-        ctype=h.get("content-type","")
-        txt=data.decode("utf-8-sig",errors="replace")
-        if txt.lstrip().startswith("#EXTM3U") or "mpegurl" in ctype.lower():
-            return PlainTextResponse(rewrite_playlist(txt,sid,final_url,hosts),media_type="application/vnd.apple.mpegurl",headers={"Cache-Control":"no-store"})
-        return PlainTextResponse(txt,media_type=ctype or "text/plain")
+        is_playlist=urlparse(target).path.lower().endswith((".m3u8",".m3u"))
+        if is_playlist:
+            data,h,final_url,status=await upstream_bytes(target,hosts,headers_for(s))
+            txt=data.decode("utf-8-sig",errors="replace")
+            if not txt.lstrip().startswith("#EXTM3U"): raise ValueError("上游不是有效的 M3U8")
+            return PlainTextResponse(rewrite_playlist(txt,sid,final_url,hosts),
+                media_type="application/vnd.apple.mpegurl",headers={"Cache-Control":"no-store"})
+        return await stream_response(target,hosts,headers_for(s))
     except ValueError as e: raise HTTPException(400,str(e))
     except httpx.HTTPError as e: raise HTTPException(502,"上游请求失败："+str(e)[:200])
 
