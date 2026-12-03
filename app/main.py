@@ -140,15 +140,58 @@ def rewrite_playlist(txt,sid,base,hosts):
             target=urljoin(base,st); validate_url(target,hosts); out.append(proxy_url(sid,target))
     return "\n".join(out)+"\n"
 
+COLLECTOR_DEFAULT_DAYS=1
+collector_state={"running":False,"started_at":"","finished_at":"","last_result":None,"last_error":"","next_run":""}
+collector_lock=asyncio.Lock()
+
+def collector_interval_days():
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        row=c.execute("SELECT value FROM app_settings WHERE key='collector_interval_days'").fetchone()
+        if not row:
+            c.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES('collector_interval_days',?)",(str(COLLECTOR_DEFAULT_DAYS),))
+            return COLLECTOR_DEFAULT_DAYS
+        try: return max(1,min(365,int(row[0])))
+        except Exception: return COLLECTOR_DEFAULT_DAYS
+
+def set_collector_interval_days(days):
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        c.execute("INSERT INTO app_settings(key,value) VALUES('collector_interval_days',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(days),))
+
+async def execute_collection():
+    if collector_lock.locked():
+        raise HTTPException(409,"自动收集正在运行，请稍后查看状态")
+    async with collector_lock:
+        collector_state.update(running=True,started_at=now(),last_error="")
+        try:
+            result=await collect_all()
+            collector_state.update(last_result=result,last_error="")
+            return result
+        except Exception as exc:
+            collector_state.update(last_error=str(exc)[:500])
+            raise
+        finally:
+            collector_state.update(running=False,finished_at=now(),
+                next_run=datetime.fromtimestamp(time.time()+collector_interval_days()*86400,timezone.utc).isoformat(timespec="seconds"))
+
 async def collector_scheduler():
+    collector_state["next_run"]=datetime.fromtimestamp(time.time()+collector_interval_days()*86400,timezone.utc).isoformat(timespec="seconds")
     while True:
-        await asyncio.sleep(6*60*60)
-        try: await collect_all()
-        except Exception: pass
+        await asyncio.sleep(10)
+        if collector_state["running"]: continue
+        try:
+            due=datetime.fromisoformat(collector_state["next_run"]).timestamp() if collector_state["next_run"] else 0
+            if time.time()>=due: await execute_collection()
+        except HTTPException: pass
+        except Exception as exc:
+            collector_state.update(last_error=str(exc)[:500],finished_at=now(),
+                next_run=datetime.fromtimestamp(time.time()+collector_interval_days()*86400,timezone.utc).isoformat(timespec="seconds"))
 
 @asynccontextmanager
 async def lifespan(app):
     init_db(); init_collector_db()
+    collector_interval_days()
     task=asyncio.create_task(collector_scheduler())
     try: yield
     finally:
@@ -187,10 +230,30 @@ def delete_feed(feed_id:int,authorization:str|None=Header(default=None),x_admin_
     if not cur.rowcount: raise HTTPException(404,"收集来源不存在")
     return {"deleted":feed_id}
 
+@app.get("/api/collector/settings")
+def get_collector_settings(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    return {"interval_days":collector_interval_days()}
+
+@app.post("/api/collector/settings")
+def update_collector_settings(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    try: days=int(p.get("interval_days",COLLECTOR_DEFAULT_DAYS))
+    except Exception: raise HTTPException(400,"扫描间隔必须是整数天")
+    if days<1 or days>365: raise HTTPException(400,"扫描间隔范围为 1 至 365 天")
+    set_collector_interval_days(days)
+    collector_state["next_run"]=datetime.fromtimestamp(time.time()+days*86400,timezone.utc).isoformat(timespec="seconds")
+    return {"interval_days":days,"next_run":collector_state["next_run"]}
+
+@app.get("/api/collector/status")
+def get_collector_status(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    return {**collector_state,"interval_days":collector_interval_days()}
+
 @app.post("/api/collector/run")
 async def run_collector(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
-    return await collect_all()
+    return await execute_collection()
 
 @app.get("/api/collector/candidates")
 def list_candidates(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
@@ -313,7 +376,7 @@ HTML=r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta nam
 </style></head><body><h1>📺 HKMTV 全地区直播管理</h1><div class="muted">大陆宽带实测 · HLS/M3U8 · Docker 自托管</div>
 <section class="panel"><b>管理令牌</b><p class="muted">令牌保存在当前浏览器。请先设置 Docker 环境变量 ADMIN_TOKEN。</p><input id="token" type="password" placeholder="输入 ADMIN_TOKEN"><div class="actions"><button onclick="saveToken()">保存令牌</button><button class="secondary" onclick="checkAll()">检测全部</button></div></section>
 <section class="panel"><h3>添加频道</h3><div class="grid"><input id="name" placeholder="频道名称"><select id="region"><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select><input id="url" placeholder="官方 HLS/M3U8 地址 https://..."><input id="logo" placeholder="台标 URL（可选）"><input id="ua" placeholder="User-Agent（可选）"><input id="referer" placeholder="Referer（可选）"><input id="hosts" placeholder="额外允许域名，逗号分隔"></div><div class="actions"><button onclick="addSource()">添加频道</button></div><p class="muted">仅添加你有权使用和转发的直播地址。代理会拦截内网地址；跨 CDN 域名请明确填写允许域名。</p></section>
-<section class="panel"><h3>自动收集直播源</h3><p class="muted">添加公开 M3U/M3U8 目录。系统每 6 小时自动扫描，也可手动扫描。收集中国大陆、香港、澳门、台湾频道；通过公开地址和安全校验后自动审核并导入频道库。</p><div class="grid"><input id="feedname" placeholder="来源名称"><input id="feedurl" placeholder="公开 M3U 列表 URL"><select id="feedregion"><option>全部</option><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select></div><div class="actions"><button onclick="addFeed()">添加收集来源</button><button class="secondary" onclick="collectNow()">立即收集</button></div><div id="feeds" class="muted" style="margin-top:12px">收集来源加载中…</div><p class="muted">系统会自动检查公开播放列表地址，通过安全校验后自动导入频道库；不再需要人工逐条审核。导入后可在频道列表中检测可播放状态。</p></section>
+<section class="panel"><h3>自动收集直播源</h3><p class="muted">自动扫描间隔可按天设置；通过公开地址和安全校验后自动审核并导入频道库。</p><div class="grid"><input id="feedname" placeholder="来源名称"><input id="feedurl" placeholder="公开 M3U 列表 URL"><select id="feedregion"><option>全部</option><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select></div><div class="actions"><button onclick="addFeed()">添加收集来源</button><button class="secondary" onclick="collectNow()">立即收集</button></div><div class="grid" style="margin-top:14px;align-items:end"><div><label for="intervalDays" class="muted">自动扫描间隔（天，1–365）</label><input id="intervalDays" type="number" min="1" max="365" step="1" value="1"></div><div><button class="secondary" onclick="saveCollectorSettings()">保存扫描间隔</button></div></div><div id="collectorStatus" class="muted" style="margin-top:14px;padding:12px;background:#101a28;border-radius:8px">正在读取扫描状态…</div><div id="feeds" class="muted" style="margin-top:12px">收集来源加载中…</div><p class="muted">运行状态每 5 秒自动刷新；手动扫描与定时扫描共用同一任务，避免重复运行。导入后频道初始为未检测状态。</p></section>
 <section class="panel"><h3>频道列表</h3><div id="summary" class="muted">正在加载…</div><div style="overflow:auto"><table><thead><tr><th>频道</th><th>地区</th><th>状态</th><th class="hide-mobile">耗时/分辨率</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div><div class="actions"><a href="/playlist.m3u?mode=direct">直连 M3U</a><a href="/playlist.m3u?mode=proxy">代理 M3U</a></div></section>
 <script>
 const $=id=>document.getElementById(id);function token(){return localStorage.getItem('hkmtv_token')||''}function saveToken(){localStorage.setItem('hkmtv_token',$('token').value);load()}$('token').value=token();
@@ -326,11 +389,12 @@ async function checkAll(){try{let d=await api('/api/check-all','POST');alert('�
 async function del(id){if(!confirm('确定删除这个频道？'))return;try{await api('/api/sources/'+id,'DELETE');await load()}catch(e){alert(e.message)}}
 
 async function loadCollector(){try{let fs=await api('/api/collector/feeds');$('feeds').innerHTML=fs.map(f=>'<div>'+esc(f.name)+'（'+esc(f.region)+'） · 自动导入 '+f.last_count+' 条 · '+esc(f.last_error||f.last_run||'尚未运行')+' <button class="danger" style="width:auto" onclick="delFeed('+f.id+')">删除</button></div>').join('')||'尚未添加来源'}catch(e){$('feeds').textContent=e.message}}
+async function loadCollectorSettings(){try{let d=await api('/api/collector/settings');$('intervalDays').value=d.interval_days}catch(e){$('collectorStatus').textContent=e.message}}
+function fmtTime(v){if(!v)return '暂无';try{return new Date(v).toLocaleString()}catch(e){return v}}
+async function loadCollectorStatus(){try{let d=await api('/api/collector/status');let html='<b>运行状态：</b> '+(d.running?'<span class="ok">● 正在扫描</span>':'<span class="unknown">● 空闲，等待下次扫描</span>')+'<br><b>扫描间隔：</b> '+d.interval_days+' 天<br><b>开始时间：</b> '+fmtTime(d.started_at)+'<br><b>最近完成：</b> '+fmtTime(d.finished_at)+'<br><b>下次自动扫描：</b> '+fmtTime(d.next_run);if(d.last_result)html+='<br><b>上次结果：</b> '+d.last_result.feeds+' 个来源，自动导入 '+d.last_result.added+' 个频道';if(d.last_error)html+='<br><span class="bad"><b>任务错误：</b> '+esc(d.last_error)+'</span>';$('collectorStatus').innerHTML=html}catch(e){$('collectorStatus').textContent=e.message}}
+async function saveCollectorSettings(){try{let days=Number($('intervalDays').value);if(!Number.isInteger(days)||days<1||days>365)throw Error('请输入 1 至 365 的整数天');await api('/api/collector/settings','POST',{interval_days:days});await loadCollectorStatus();alert('自动扫描间隔已保存：每 '+days+' 天')}catch(e){alert(e.message)}}
 async function addFeed(){try{await api('/api/collector/feeds','POST',{name:$('feedname').value,url:$('feedurl').value,region:$('feedregion').value});$('feedname').value='';$('feedurl').value='';await loadCollector()}catch(e){alert(e.message)}}
 async function delFeed(id){if(!confirm('删除收集来源？'))return;try{await api('/api/collector/feeds/'+id,'DELETE');await loadCollector()}catch(e){alert(e.message)}}
-async function collectNow(){try{let d=await api('/api/collector/run','POST');alert('扫描完成：自动审核并导入 '+d.added+' 个频道');await loadCollector();await load()}catch(e){alert(e.message)}}
-async function approveCandidate(id){try{await api('/api/collector/candidates/'+id+'/approve','POST');await loadCollector();await load()}catch(e){alert(e.message)}}
-async function rejectCandidate(id){try{await api('/api/collector/candidates/'+id+'/reject','POST');await loadCollector()}catch(e){alert(e.message)}}
-
-load();loadCollector();
+async function collectNow(){try{let d=await api('/api/collector/run','POST');alert('扫描完成：自动审核并导入 '+d.added+' 个频道');await loadCollector();await load();await loadCollectorStatus()}catch(e){alert(e.message)}}
+load();loadCollector();loadCollectorSettings();loadCollectorStatus();setInterval(loadCollectorStatus,5000);
 </script></body></html>"""
