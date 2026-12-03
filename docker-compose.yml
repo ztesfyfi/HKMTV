@@ -1,7 +1,6 @@
 services:
   hkmtv:
-    build:
-      context: https://github.com/ztesfyfi/HKMTV.git#main
+    image: ghcr.io/ztesfyfi/hkmtv:latest
     container_name: hkmtv
     restart: unless-stopped
     environment:
