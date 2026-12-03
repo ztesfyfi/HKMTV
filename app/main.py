@@ -313,6 +313,7 @@ HTML=r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta nam
 </style></head><body><h1>📺 HKMTV 港澳台精选直播</h1><div class="muted">大陆宽带实测 · HLS/M3U8 · Docker 自托管</div>
 <section class="panel"><b>管理令牌</b><p class="muted">令牌保存在当前浏览器。请先设置 Docker 环境变量 ADMIN_TOKEN。</p><input id="token" type="password" placeholder="输入 ADMIN_TOKEN"><div class="actions"><button onclick="saveToken()">保存令牌</button><button class="secondary" onclick="checkAll()">检测全部</button></div></section>
 <section class="panel"><h3>添加频道</h3><div class="grid"><input id="name" placeholder="频道名称"><select id="region"><option>香港</option><option>澳门</option><option>台湾</option></select><input id="url" placeholder="官方 HLS/M3U8 地址 https://..."><input id="logo" placeholder="台标 URL（可选）"><input id="ua" placeholder="User-Agent（可选）"><input id="referer" placeholder="Referer（可选）"><input id="hosts" placeholder="额外允许域名，逗号分隔"></div><div class="actions"><button onclick="addSource()">添加频道</button></div><p class="muted">仅添加你有权使用和转发的直播地址。代理会拦截内网地址；跨 CDN 域名请明确填写允许域名。</p></section>
+<section class="panel"><h3>自动收集直播源</h3><p class="muted">添加公开 M3U/M3U8 目录。系统每 6 小时自动扫描，也可手动扫描。仅收集香港、澳门、台湾频道；新源先进入待审核列表，不会直接发布到播放订阅。</p><div class="grid"><input id="feedname" placeholder="来源名称"><input id="feedurl" placeholder="公开 M3U 列表 URL"><select id="feedregion"><option>全部</option><option>香港</option><option>澳门</option><option>台湾</option></select></div><div class="actions"><button onclick="addFeed()">添加收集来源</button><button class="secondary" onclick="collectNow()">立即收集</button></div><div id="feeds" class="muted" style="margin-top:12px">收集来源加载中…</div><h4>待审核候选源</h4><div id="candidates" class="muted">候选源加载中…</div></section>
 <section class="panel"><h3>频道列表</h3><div id="summary" class="muted">正在加载…</div><div style="overflow:auto"><table><thead><tr><th>频道</th><th>地区</th><th>状态</th><th class="hide-mobile">耗时/分辨率</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div><div class="actions"><a href="/playlist.m3u?mode=direct">直连 M3U</a><a href="/playlist.m3u?mode=proxy">代理 M3U</a></div></section>
 <script>
 const $=id=>document.getElementById(id);function token(){return localStorage.getItem('hkmtv_token')||''}function saveToken(){localStorage.setItem('hkmtv_token',$('token').value);load()}$('token').value=token();
@@ -323,5 +324,13 @@ async function addSource(){try{await api('/api/sources','POST',{name:$('name').v
 async function checkOne(id){try{await api('/api/sources/'+id+'/check','POST');await load()}catch(e){alert(e.message)}}
 async function checkAll(){try{let d=await api('/api/check-all','POST');alert('检测完成：'+d.total+' 个频道');await load()}catch(e){alert(e.message)}}
 async function del(id){if(!confirm('确定删除这个频道？'))return;try{await api('/api/sources/'+id,'DELETE');await load()}catch(e){alert(e.message)}}
-load();
+
+async function loadCollector(){try{let fs=await api('/api/collector/feeds');$('feeds').innerHTML=fs.map(f=>'<div>'+esc(f.name)+'（'+esc(f.region)+'） · 新增 '+f.last_count+' · '+esc(f.last_error||f.last_run||'尚未运行')+' <button class="danger" style="width:auto" onclick="delFeed('+f.id+')">删除</button></div>').join('')||'尚未添加来源';let cs=await api('/api/collector/candidates');$('candidates').innerHTML=cs.map(c=>'<div style="padding:8px 0;border-bottom:1px solid #2b3b50">'+esc(c.name)+' · '+esc(c.region)+'<div class="muted">'+esc(c.url)+'</div><button style="width:auto" onclick="approveCandidate('+c.id+')">审核通过并导入</button> <button class="danger" style="width:auto" onclick="rejectCandidate('+c.id+')">忽略</button></div>').join('')||'暂无待审核候选源'}catch(e){$('feeds').textContent=e.message}}
+async function addFeed(){try{await api('/api/collector/feeds','POST',{name:$('feedname').value,url:$('feedurl').value,region:$('feedregion').value});$('feedname').value='';$('feedurl').value='';await loadCollector()}catch(e){alert(e.message)}}
+async function delFeed(id){if(!confirm('删除收集来源？'))return;try{await api('/api/collector/feeds/'+id,'DELETE');await loadCollector()}catch(e){alert(e.message)}}
+async function collectNow(){try{let d=await api('/api/collector/run','POST');alert('扫描完成：新增候选 '+d.added+' 条');await loadCollector()}catch(e){alert(e.message)}}
+async function approveCandidate(id){try{await api('/api/collector/candidates/'+id+'/approve','POST');await loadCollector();await load()}catch(e){alert(e.message)}}
+async function rejectCandidate(id){try{await api('/api/collector/candidates/'+id+'/reject','POST');await loadCollector()}catch(e){alert(e.message)}}
+
+load();loadCollector();
 </script></body></html>"""
