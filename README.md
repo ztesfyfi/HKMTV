@@ -7,7 +7,7 @@
 ## 当前功能
 
 - 中国大陆、香港、澳门、台湾频道分类。
-- 自动收集预置来源：iptv.hacks.tools、iptv-org、Nexonic IPTV、Free-TV/IPTV、Doubo、PublicM3U。
+- 自动收集预置来源：iptv.hacks.tools、iptv-org、Nexonic IPTV、Free-TV/IPTV、Doubo、PublicM3U，以及 CS3306/IPTV-Sources 多源聚合列表（只进入候选审核，不直接发布）。
 - 对 M3U/M3U8 列表直接解析；对静态网页目录提取其中公开的 M3U/M3U8 链接，不执行第三方 JavaScript。
 - 中国大陆来源增加 iptv-org、Nexonic IPTV、Doubo 的 CN 列表入口；全球列表中按频道名称和元数据筛选中国大陆频道。
 - 自动按频道元数据识别地区；可在后台添加其他公开来源，按地区过滤。
