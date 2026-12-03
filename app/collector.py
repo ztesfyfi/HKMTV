@@ -240,12 +240,15 @@ async def verify_and_import_candidates():
 
 
 async def collect_all(progress_callback=None):
+    if progress_callback: progress_callback("第二层：搜索公开网页与 GitHub 仓库")
+    from .discovery import discover_public_sources
+    discovery = await discover_public_sources()
     with _db() as c:
         ids = [r[0] for r in c.execute("SELECT id FROM collection_feeds WHERE enabled=1").fetchall()]
-    if progress_callback: progress_callback("扫描收集")
+    if progress_callback: progress_callback("扫描固定来源与新发现来源")
     results = []
     for feed_id in ids:
         results.append(await collect_feed(feed_id))
     if progress_callback: progress_callback("检测可用性并自动导入")
     verification = await verify_and_import_candidates()
-    return {"feeds": len(results), **verification, "results": results}
+    return {"feeds": len(results), "discovery": discovery, **verification, "results": results}
