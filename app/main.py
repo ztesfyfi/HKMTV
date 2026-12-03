@@ -163,14 +163,16 @@ async def check_one(sid):
     except Exception as e:
         ms=int((time.monotonic()-start)*1000); msg=str(e)[:500]
         with db() as c:
-            row=c.execute("SELECT failure_count FROM sources WHERE id=?",(sid,)).fetchone()
-            failures=(row[0] if row else 0)+1
+            row=c.execute("SELECT failure_count,status FROM sources WHERE id=?",(sid,)).fetchone()
+            failures=(row["failure_count"] if row else 0)+1
+            was_verified=bool(row and row["status"]=="分片可访问")
             auto_off=failures>=3
-            label="连续失败停用" if auto_off else "检测失败"
+            label="连续失败停用" if auto_off else ("复检失败" if was_verified else "检测失败")
+            stored_status="连续失败停用" if auto_off else ("分片可访问" if was_verified else "检测失败")
             c.execute("""UPDATE sources SET status=?,latency_ms=?,last_check=?,last_error=?,
                 failure_count=?,enabled=CASE WHEN ? THEN 0 ELSE enabled END,
                 auto_disabled=CASE WHEN ? THEN 1 ELSE auto_disabled END WHERE id=?""",
-                (label,ms,now(),msg,failures,int(auto_off),int(auto_off),sid))
+                (stored_status,ms,now(),msg,failures,int(auto_off),int(auto_off),sid))
         return {"id":sid,"status":label,"failure_count":failures,"error":msg}
 
 async def check_sources(ids, concurrency=5):
@@ -234,7 +236,7 @@ async def execute_collection():
             result["health_check"]={
                 "total":len(checks),
                 "available":sum(1 for x in checks if x["status"]=="分片可访问"),
-                "failed":sum(1 for x in checks if x["status"]=="检测失败"),
+                "failed":sum(1 for x in checks if x["status"] in ("检测失败","复检失败")),
                 "auto_disabled":sum(1 for x in checks if x["status"]=="连续失败停用")
             }
             collector_state.update(last_result=result,last_error="")
@@ -384,7 +386,7 @@ async def check_all(authorization:str|None=Header(default=None),x_admin_token:st
     with db() as c: ids=[r[0] for r in c.execute("SELECT id FROM sources WHERE enabled=1 OR auto_disabled=1").fetchall()]
     results=await check_sources(ids,concurrency=5)
     return {"total":len(results),"available":sum(1 for x in results if x["status"]=="分片可访问"),
-            "failed":sum(1 for x in results if x["status"]=="检测失败"),
+            "failed":sum(1 for x in results if x["status"] in ("检测失败","复检失败")),
             "auto_disabled":sum(1 for x in results if x["status"]=="连续失败停用"),"results":results}
 @app.get("/playlist.m3u",response_class=PlainTextResponse)
 def playlist(mode:str=Query(default="direct",pattern="^(direct|proxy)$")):
