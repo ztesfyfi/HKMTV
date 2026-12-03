@@ -170,7 +170,7 @@ def list_feeds(authorization:str|None=Header(default=None),x_admin_token:str|Non
 @app.post("/api/collector/feeds")
 def add_feed(p:FeedIn,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
-    if p.region not in ("全部", *REGIONS): raise HTTPException(400,"地区必须为全部、香港、澳门或台湾")
+    if p.region not in ("全部", *REGIONS): raise HTTPException(400,"地区必须为全部、中国大陆、香港、澳门或台湾")
     try: validate_feed_url(p.url)
     except Exception as e: raise HTTPException(400,str(e))
     try:
@@ -226,7 +226,7 @@ def list_sources(authorization:str|None=Header(default=None),x_admin_token:str|N
 @app.post("/api/sources")
 def add_source(p:SourceIn,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
-    if p.region not in REGIONS: raise HTTPException(400,"地区必须为香港、澳门或台湾")
+    if p.region not in REGIONS: raise HTTPException(400,"地区必须为中国大陆、香港、澳门或台湾")
     try:
         hosts=host_set(p.url,p.allowed_hosts); validate_url(p.url,set(hosts))
     except Exception as e: raise HTTPException(400,str(e))
