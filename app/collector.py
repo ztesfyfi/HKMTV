@@ -8,6 +8,22 @@ TIMEOUT = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "12"))
 MAX_FEED_BYTES = 8 * 1024 * 1024
 REGIONS = {"香港", "澳门", "台湾"}
 
+# Built-in public discovery sources; website directories are parsed for M3U links.
+DEFAULT_FEEDS = [
+    ("iptv.hacks.tools 目录", "https://iptv.hacks.tools/", "全部"),
+    ("iptv-org 香港", "https://iptv-org.github.io/iptv/countries/hk.m3u", "香港"),
+    ("iptv-org 澳门", "https://iptv-org.github.io/iptv/countries/mo.m3u", "澳门"),
+    ("iptv-org 台湾", "https://iptv-org.github.io/iptv/countries/tw.m3u", "台湾"),
+    ("Nexonic IPTV 香港", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/hk.m3u", "香港"),
+    ("Nexonic IPTV 澳门", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/mo.m3u", "澳门"),
+    ("Nexonic IPTV 台湾", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/tw.m3u", "台湾"),
+    ("Free-TV IPTV 全球列表", "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8", "全部"),
+    ("Doubo 香港", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/hk.m3u", "香港"),
+    ("Doubo 澳门", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/mo.m3u", "澳门"),
+    ("Doubo 台湾", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/tw.m3u", "台湾"),
+    ("PublicM3U 来源目录", "https://publicm3u.com/resources/", "全部"),
+]
+
 def _db():
     c = sqlite3.connect(DB_PATH)
     c.row_factory = sqlite3.Row
@@ -74,6 +90,20 @@ def parse_m3u(text, only_region=None):
         unique.setdefault(item["url"], item)
     return list(unique.values())
 
+def extract_playlist_links(page, base_url):
+    # Extract static public playlist links; never execute third-party scripts.
+    found = set()
+    for raw in re.findall(r'''(?:href|src|data-url)\\s*=\\s*["']([^"']+)["']''', page, re.I):
+        target = urljoin(base_url, raw.strip())
+        p = urlparse(target)
+        if p.scheme in ("http", "https") and p.hostname and re.search(r"\\.m3u8?(?:$|[?#])", p.path + ("?" + p.query if p.query else ""), re.I):
+            found.add(target)
+    for raw in re.findall(r'''https?://[^\\s"'<>]+?\\.m3u8?(?:\\?[^\\s"'<>]*)?''', page, re.I):
+        target = raw.rstrip("),;]")
+        if urlparse(target).hostname:
+            found.add(target)
+    return sorted(found)[:30]
+
 def init_collector_db():
     with _db() as c:
         c.execute("""CREATE TABLE IF NOT EXISTS collection_feeds(
@@ -86,6 +116,16 @@ def init_collector_db():
             url TEXT NOT NULL UNIQUE, logo TEXT DEFAULT '', feed_id INTEGER,
             status TEXT NOT NULL DEFAULT '待审核', created_at TEXT NOT NULL,
             FOREIGN KEY(feed_id) REFERENCES collection_feeds(id))""")
+        # Add built-in sources without overwriting or deleting user-added feeds.
+        for name, url, region in DEFAULT_FEEDS:
+            try:
+                validate_feed_url(url)
+                c.execute("""INSERT OR IGNORE INTO collection_feeds
+                    (name,url,region,enabled,created_at) VALUES(?,?,?,1,?)""",
+                    (name, url, region, _now()))
+            except Exception:
+                # A transient DNS issue must not prevent startup.
+                continue
 
 async def _fetch_feed(url):
     current = validate_feed_url(url)
@@ -116,7 +156,22 @@ async def collect_feed(feed_id):
         return {"feed_id": feed_id, "added": 0, "error": "来源不存在或已停用"}
     try:
         text = await _fetch_feed(feed["url"])
-        items = parse_m3u(text, None if feed["region"] == "全部" else feed["region"])
+        if text.lstrip().startswith("#EXTM3U"):
+            items = parse_m3u(text, None if feed["region"] == "全部" else feed["region"])
+        else:
+            # Directory pages (e.g. source indexes) are searched for linked M3U files.
+            items = []
+            for link in extract_playlist_links(text, feed["url"]):
+                try:
+                    body = await _fetch_feed(link)
+                    if body.lstrip().startswith("#EXTM3U"):
+                        items.extend(parse_m3u(body, None if feed["region"] == "全部" else feed["region"]))
+                except Exception:
+                    continue
+            unique = {}
+            for item in items:
+                unique.setdefault(item["url"], item)
+            items = list(unique.values())
         added = 0
         with _db() as c:
             for item in items:
