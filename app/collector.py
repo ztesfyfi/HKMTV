@@ -182,13 +182,42 @@ async def collect_feed(feed_id):
         with _db() as c:
             for item in items:
                 try:
-                    _public_host(urlparse(item["url"]).hostname)
+                    host = urlparse(item["url"]).hostname
+                    _public_host(host)
+                    hosts = sorted({host.lower().rstrip(".")})
+                    # Automatically review and import only public HTTP(S) playlist URLs.
+                    validate_feed_url(item["url"])
                     cur = c.execute("""INSERT OR IGNORE INTO collected_candidates
-                        (name,region,url,logo,feed_id,status,created_at) VALUES(?,?,?,?,?,'待审核',?)""",
+                        (name,region,url,logo,feed_id,status,created_at) VALUES(?,?,?,?,?,'已导入',?)""",
                         (item["name"], item["region"], item["url"], item["logo"], feed_id, _now()))
-                    added += max(cur.rowcount, 0)
+                    if cur.rowcount:
+                        c.execute("""INSERT INTO sources
+                            (name,region,url,logo,allowed_hosts,enabled,status,created_at)
+                            VALUES(?,?,?,?,?,1,'未检测',?)""",
+                            (item["name"], item["region"], item["url"], item["logo"],
+                             json.dumps(hosts, ensure_ascii=False), _now()))
+                        added += 1
                 except (ValueError, TypeError):
                     continue
+            # Migrate any candidates collected by an older version.
+            pending = c.execute("SELECT * FROM collected_candidates WHERE status='待审核'").fetchall()
+            for item in pending:
+                try:
+                    host = urlparse(item["url"]).hostname
+                    _public_host(host)
+                    validate_feed_url(item["url"])
+                    hosts = sorted({host.lower().rstrip(".")})
+                    exists = c.execute("SELECT 1 FROM sources WHERE url=?", (item["url"],)).fetchone()
+                    if not exists:
+                        c.execute("""INSERT INTO sources
+                            (name,region,url,logo,allowed_hosts,enabled,status,created_at)
+                            VALUES(?,?,?,?,?,1,'未检测',?)""",
+                            (item["name"], item["region"], item["url"], item["logo"],
+                             json.dumps(hosts, ensure_ascii=False), _now()))
+                    c.execute("UPDATE collected_candidates SET status='已导入' WHERE id=?", (item["id"],))
+                    added += 0 if exists else 1
+                except (ValueError, TypeError):
+                    c.execute("UPDATE collected_candidates SET status='已忽略' WHERE id=?", (item["id"],))
             c.execute("UPDATE collection_feeds SET last_run=?,last_count=?,last_error='' WHERE id=?",
                       (_now(), added, feed_id))
         return {"feed_id": feed_id, "found": len(items), "added": added}
