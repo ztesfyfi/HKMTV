@@ -82,7 +82,7 @@ def parse_m3u(text, only_region=None):
             info = line
             name = line.split(",", 1)[1].strip() if "," in line else ""
         elif not line.startswith("#") and line.startswith(("http://", "https://")):
-            region = _region(info, name)
+            region = _region(info, name) or (only_region if only_region and only_region != "全部" else None)
             if region and (not only_region or only_region == "全部" or region == only_region):
                 p = urlparse(line)
                 if p.scheme in ("http", "https") and p.hostname and re.search(r"\.m3u8?(?:$|[?#])", p.path + ("?" + p.query if p.query else ""), re.I):
