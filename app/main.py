@@ -114,9 +114,10 @@ async def check_one(sid):
         return {"id":sid,"status":"不可用","error":msg}
 
 def enc(url): return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
-def proxy_url(sid,url):
+def proxy_url(sid,url,playlist=False):
     sig=hmac.new(ADMIN_TOKEN.encode(),(str(sid)+"|"+url).encode(),hashlib.sha256).hexdigest()
-    return "/proxy/"+str(sid)+"?u="+enc(url)+"&sig="+sig
+    is_pl=playlist or urlparse(url).path.lower().endswith((".m3u8",".m3u"))
+    return "/proxy/"+str(sid)+"?u="+enc(url)+"&sig="+sig+("&pl=1" if is_pl else "")
 def rewrite_playlist(txt,sid,base,hosts):
     out=[]
     for line in txt.splitlines():
