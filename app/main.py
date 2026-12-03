@@ -106,8 +106,8 @@ async def check_one(sid):
         if not txt.lstrip().startswith("#EXTM3U"): raise ValueError("响应不是有效的 M3U8 播放列表")
         m=re.search(r"RESOLUTION=(\d+x\d+)",txt); res=m.group(1) if m else ("多码率" if "BANDWIDTH=" in txt else "")
         ms=int((time.monotonic()-start)*1000)
-        with db() as c: c.execute("UPDATE sources SET status='可访问',status_code=?,latency_ms=?,resolution=?,last_check=?,last_error='' WHERE id=?",(status,ms,res,now(),sid))
-        return {"id":sid,"status":"可访问","latency_ms":ms,"resolution":res}
+        with db() as c: c.execute("UPDATE sources SET status='清单可访问',status_code=?,latency_ms=?,resolution=?,last_check=?,last_error='' WHERE id=?",(status,ms,res,now(),sid))
+        return {"id":sid,"status":"清单可访问","latency_ms":ms,"resolution":res}
     except Exception as e:
         ms=int((time.monotonic()-start)*1000); msg=str(e)[:500]
         with db() as c: c.execute("UPDATE sources SET status='不可用',latency_ms=?,last_check=?,last_error=? WHERE id=?",(ms,now(),msg,sid))
@@ -177,7 +177,7 @@ async def check_all(authorization:str|None=Header(default=None),x_admin_token:st
     return {"total":len(results),"results":results}
 @app.get("/playlist.m3u",response_class=PlainTextResponse)
 def playlist(mode:str=Query(default="direct",pattern="^(direct|proxy)$")):
-    with db() as c: rows=c.execute("SELECT * FROM sources WHERE enabled=1 AND status='可访问' ORDER BY region,name").fetchall()
+    with db() as c: rows=c.execute("SELECT * FROM sources WHERE enabled=1 AND status='清单可访问' ORDER BY region,name").fetchall()
     lines=["#EXTM3U"]
     for r in rows:
         s=row_dict(r); logo=(' tvg-logo="'+s["logo"]+'"') if s["logo"] else ""
@@ -243,7 +243,7 @@ HTML=r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta nam
 const $=id=>document.getElementById(id);function token(){return localStorage.getItem('hkmtv_token')||''}function saveToken(){localStorage.setItem('hkmtv_token',$('token').value);load()}$('token').value=token();
 async function api(path,method='GET',body){let r=await fetch(path,{method,headers:{'Content-Type':'application/json','X-Admin-Token':token()},body:body?JSON.stringify(body):undefined});let d=await r.json().catch(()=>({detail:r.statusText}));if(!r.ok)throw Error(d.detail||r.statusText);return d}
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-async function load(){try{let a=await api('/api/sources');$('summary').textContent='共 '+a.length+' 个频道；只有“可访问”频道会进入 M3U。';$('rows').innerHTML=a.map(s=>'<tr><td>'+esc(s.name)+'</td><td>'+esc(s.region)+'</td><td class="'+(s.status==='可访问'?'ok':s.status==='不可用'?'bad':'unknown')+'">'+esc(s.status)+'</td><td class="hide-mobile">'+(s.latency_ms??'-')+' ms / '+esc(s.resolution||'-')+'</td><td><button class="secondary" onclick="checkOne('+s.id+')">检测</button> <button class="danger" onclick="del('+s.id+')">删除</button></td></tr>').join('')||'<tr><td colspan="5">尚未添加频道。不会预置未经验证的直播地址。</td></tr>'}catch(e){$('summary').textContent=e.message}}
+async function load(){try{let a=await api('/api/sources');$('summary').textContent='共 '+a.length+' 个频道；只有“清单可访问”频道会进入 M3U。';$('rows').innerHTML=a.map(s=>'<tr><td>'+esc(s.name)+'</td><td>'+esc(s.region)+'</td><td class="'+(s.status==='清单可访问'?'ok':s.status==='不可用'?'bad':'unknown')+'">'+esc(s.status)+'</td><td class="hide-mobile">'+(s.latency_ms??'-')+' ms / '+esc(s.resolution||'-')+'</td><td><button class="secondary" onclick="checkOne('+s.id+')">检测</button> <button class="danger" onclick="del('+s.id+')">删除</button></td></tr>').join('')||'<tr><td colspan="5">尚未添加频道。不会预置未经验证的直播地址。</td></tr>'}catch(e){$('summary').textContent=e.message}}
 async function addSource(){try{await api('/api/sources','POST',{name:$('name').value,region:$('region').value,url:$('url').value,logo:$('logo').value,user_agent:$('ua').value,referer:$('referer').value,allowed_hosts:$('hosts').value});['name','url','logo','ua','referer','hosts'].forEach(x=>$(x).value='');await load()}catch(e){alert(e.message)}}
 async function checkOne(id){try{await api('/api/sources/'+id+'/check','POST');await load()}catch(e){alert(e.message)}}
 async function checkAll(){try{let d=await api('/api/check-all','POST');alert('检测完成：'+d.total+' 个频道');await load()}catch(e){alert(e.message)}}
