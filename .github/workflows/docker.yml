@@ -22,7 +22,7 @@ jobs:
           python-version: "3.12"
 
       - name: Compile Python
-        run: python -m py_compile app/main.py app/collector.py
+        run: python -m py_compile app/main.py app/collector.py app/discovery.py
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
