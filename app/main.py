@@ -181,7 +181,7 @@ def playlist(mode:str=Query(default="direct",pattern="^(direct|proxy)$")):
     for r in rows:
         s=row_dict(r); logo=(' tvg-logo="'+s["logo"]+'"') if s["logo"] else ""
         lines.append('#EXTINF:-1 tvg-name="'+s["name"]+'"'+logo+' group-title="'+s["region"]+'",'+s["name"])
-        lines.append(proxy_url(s["id"],s["url"]) if mode=="proxy" else s["url"])
+        lines.append(proxy_url(s["id"],s["url"],True) if mode=="proxy" else s["url"])
     return "\n".join(lines)+"\n"
 async def stream_response(target,hosts,headers):
     client=httpx.AsyncClient(timeout=TIMEOUT,follow_redirects=False,trust_env=False)
@@ -212,7 +212,7 @@ async def stream_response(target,hosts,headers):
         raise
 
 @app.get("/proxy/{sid}")
-async def proxy(sid:int,u:str,sig:str):
+async def proxy(sid:int,u:str,sig:str,pl:int=0):
     s=get_source(sid)
     if not s["enabled"]: raise HTTPException(403,"频道已停用")
     try:
@@ -220,7 +220,7 @@ async def proxy(sid:int,u:str,sig:str):
         expected=hmac.new(ADMIN_TOKEN.encode(),(str(sid)+"|"+target).encode(),hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig,expected): raise ValueError("代理签名无效")
         hosts=set(s["allowed_hosts"]); validate_url(target,hosts)
-        is_playlist=urlparse(target).path.lower().endswith((".m3u8",".m3u"))
+        is_playlist=bool(pl) or urlparse(target).path.lower().endswith((".m3u8",".m3u"))
         if is_playlist:
             data,h,final_url,status=await upstream_bytes(target,hosts,headers_for(s))
             txt=data.decode("utf-8-sig",errors="replace")
