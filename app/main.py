@@ -6,6 +6,7 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
+from .collector import init_collector_db, validate_feed_url, collect_all
 
 DB_PATH=os.getenv("DATABASE_PATH","/data/hkmtv.db")
 ADMIN_TOKEN=os.getenv("ADMIN_TOKEN","change-this-token")
@@ -63,6 +64,11 @@ def admin(authorization,x_admin_token):
 
 def row_dict(r):
     d=dict(r); d["enabled"]=bool(d["enabled"]); d["allowed_hosts"]=json.loads(d["allowed_hosts"]); return d
+
+class FeedIn(BaseModel):
+    name:str=Field(min_length=1,max_length=80)
+    url:str=Field(min_length=8,max_length=2048)
+    region:str="全部"
 
 class SourceIn(BaseModel):
     name:str=Field(min_length=1,max_length=80)
@@ -134,15 +140,84 @@ def rewrite_playlist(txt,sid,base,hosts):
             target=urljoin(base,st); validate_url(target,hosts); out.append(proxy_url(sid,target))
     return "\n".join(out)+"\n"
 
+async def collector_scheduler():
+    while True:
+        await asyncio.sleep(6*60*60)
+        try: await collect_all()
+        except Exception: pass
+
 @asynccontextmanager
 async def lifespan(app):
-    init_db(); yield
+    init_db(); init_collector_db()
+    task=asyncio.create_task(collector_scheduler())
+    try: yield
+    finally:
+        task.cancel()
+        try: await task
+        except asyncio.CancelledError: pass
 app=FastAPI(title="HKMTV",version="0.1.0",lifespan=lifespan)
 
 @app.get("/health")
 def health(): return {"ok":True,"service":"HKMTV"}
 @app.get("/",response_class=HTMLResponse)
 def home(): return HTML
+
+@app.get("/api/collector/feeds")
+def list_feeds(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    with db() as c: return [dict(r) for r in c.execute("SELECT * FROM collection_feeds ORDER BY id DESC").fetchall()]
+
+@app.post("/api/collector/feeds")
+def add_feed(p:FeedIn,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    if p.region not in ("全部", *REGIONS): raise HTTPException(400,"地区必须为全部、香港、澳门或台湾")
+    try: validate_feed_url(p.url)
+    except Exception as e: raise HTTPException(400,str(e))
+    try:
+        with db() as c:
+            cur=c.execute("INSERT INTO collection_feeds(name,url,region,created_at) VALUES(?,?,?,?)",(p.name,p.url,p.region,now()))
+            fid=cur.lastrowid
+    except sqlite3.IntegrityError: raise HTTPException(409,"这个收集来源已经存在")
+    return {"id":fid,"name":p.name,"url":p.url,"region":p.region}
+
+@app.delete("/api/collector/feeds/{feed_id}")
+def delete_feed(feed_id:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    with db() as c: cur=c.execute("DELETE FROM collection_feeds WHERE id=?",(feed_id,))
+    if not cur.rowcount: raise HTTPException(404,"收集来源不存在")
+    return {"deleted":feed_id}
+
+@app.post("/api/collector/run")
+async def run_collector(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    return await collect_all()
+
+@app.get("/api/collector/candidates")
+def list_candidates(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    with db() as c: return [dict(r) for r in c.execute("SELECT * FROM collected_candidates WHERE status='待审核' ORDER BY region,name").fetchall()]
+
+@app.post("/api/collector/candidates/{candidate_id}/approve")
+def approve_candidate(candidate_id:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    with db() as c:
+        item=c.execute("SELECT * FROM collected_candidates WHERE id=? AND status='待审核'",(candidate_id,)).fetchone()
+        if not item: raise HTTPException(404,"候选直播源不存在或已处理")
+        try:
+            hosts=host_set(item["url"]); validate_url(item["url"],set(hosts))
+        except Exception as e: raise HTTPException(400,str(e))
+        cur=c.execute("INSERT INTO sources(name,region,url,logo,allowed_hosts,enabled,status,created_at) VALUES(?,?,?,?,?,1,'未检测',?)",(item["name"],item["region"],item["url"],item["logo"],json.dumps(hosts),now()))
+        c.execute("UPDATE collected_candidates SET status='已导入' WHERE id=?",(candidate_id,))
+        sid=cur.lastrowid
+    return get_source(sid)
+
+@app.post("/api/collector/candidates/{candidate_id}/reject")
+def reject_candidate(candidate_id:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    with db() as c: cur=c.execute("UPDATE collected_candidates SET status='已忽略' WHERE id=? AND status='待审核'",(candidate_id,))
+    if not cur.rowcount: raise HTTPException(404,"候选直播源不存在或已处理")
+    return {"ignored":candidate_id}
+
 @app.get("/api/sources")
 def list_sources(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
