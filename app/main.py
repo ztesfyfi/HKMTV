@@ -116,6 +116,31 @@ async def _fetch_playlist_child(url, hosts, headers):
     data,_,final_url,_=await upstream_bytes(url,hosts,headers,limit=MAX_BYTES)
     return data.decode("utf-8-sig",errors="replace"),final_url
 
+async def _probe_media_segment(url, hosts, headers):
+    current=url
+    async with httpx.AsyncClient(timeout=TIMEOUT,follow_redirects=False,trust_env=False) as client:
+        for _ in range(5):
+            host=(urlparse(current).hostname or "").lower().rstrip(".")
+            if host and host not in hosts:
+                public_ip_check(host)
+                hosts.add(host)
+            validate_url(current,hosts)
+            async with client.stream("GET",current,headers={**headers,"Range":"bytes=0-2047"}) as r:
+                if r.status_code in (301,302,303,307,308):
+                    loc=r.headers.get("location")
+                    if not loc: raise ValueError("媒体分片重定向缺少 Location")
+                    current=urljoin(str(r.url),loc)
+                    continue
+                r.raise_for_status()
+                first=b""
+                async for chunk in r.aiter_bytes(chunk_size=2048):
+                    first=chunk[:2048]
+                    break
+                if len(first)<32 or first.lstrip().lower().startswith((b"<!doctype html",b"<html")):
+                    raise ValueError("媒体分片响应无效")
+                return r.status_code
+    raise ValueError("媒体分片重定向次数过多")
+
 async def _probe_hls_segment(source, playlist_text, playlist_url, hosts, headers):
     # Follow one variant level, then request the first media segment. This is a
     # lightweight real-stream probe, not a guarantee of continuous playback.
@@ -140,10 +165,7 @@ async def _probe_hls_segment(source, playlist_text, playlist_url, hosts, headers
     if host and host not in hosts:
         public_ip_check(host)
         hosts.add(host)
-    data,_,_,status=await upstream_bytes(target,hosts,headers,limit=MAX_BYTES)
-    if len(data)<32 or data.lstrip().lower().startswith((b"<!doctype html",b"<html")):
-        raise ValueError("媒体分片响应无效")
-    return status
+    return await _probe_media_segment(target,hosts,headers)
 
 async def check_one(sid):
     s=get_source(sid); start=time.monotonic()
