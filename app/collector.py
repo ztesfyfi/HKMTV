@@ -93,12 +93,12 @@ def parse_m3u(text, only_region=None):
 def extract_playlist_links(page, base_url):
     # Extract static public playlist links; never execute third-party scripts.
     found = set()
-    for raw in re.findall(r'''(?:href|src|data-url)\\s*=\\s*["']([^"']+)["']''', page, re.I):
+    for raw in re.findall(r'''(?:href|src|data-url)\s*=\s*["']([^"']+)["']''', page, re.I):
         target = urljoin(base_url, raw.strip())
         p = urlparse(target)
-        if p.scheme in ("http", "https") and p.hostname and re.search(r"\\.m3u8?(?:$|[?#])", p.path + ("?" + p.query if p.query else ""), re.I):
+        if p.scheme in ("http", "https") and p.hostname and re.search(r"\.m3u8?(?:$|[?#])", p.path + ("?" + p.query if p.query else ""), re.I):
             found.add(target)
-    for raw in re.findall(r'''https?://[^\\s"'<>]+?\\.m3u8?(?:\\?[^\\s"'<>]*)?''', page, re.I):
+    for raw in re.findall(r'''https?://[^\s"'<>]+?\.m3u8?(?:\?[^\s"'<>]*)?''', page, re.I):
         target = raw.rstrip("),;]")
         if urlparse(target).hostname:
             found.add(target)
