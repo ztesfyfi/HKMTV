@@ -17,12 +17,10 @@ DEFAULT_FEEDS = [
     ("iptv-org 台湾", "https://iptv-org.github.io/iptv/countries/tw.m3u", "台湾"),
     ("Nexonic IPTV 中国大陆", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/cn.m3u", "中国大陆"),
     ("Nexonic IPTV 香港", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/hk.m3u", "香港"),
-    ("Nexonic IPTV 澳门", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/mo.m3u", "澳门"),
     ("Nexonic IPTV 台湾", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/tw.m3u", "台湾"),
     ("Free-TV IPTV 全球列表", "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8", "全部"),
     ("Doubo 中国大陆", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/cn.m3u", "中国大陆"),
     ("Doubo 香港", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/hk.m3u", "香港"),
-    ("Doubo 澳门", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/mo.m3u", "澳门"),
     ("Doubo 台湾", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/tw.m3u", "台湾"),
     ("PublicM3U 来源目录", "https://publicm3u.com/resources/", "全部"),
     ("CS3306 IPTV-Sources 多源聚合", "https://raw.githubusercontent.com/cs3306/IPTV-Sources/main/data/output/iptv_collection.m3u", "全部"),
@@ -87,7 +85,7 @@ def parse_m3u(text, only_region=None):
             region = _region(info, name)
             if region and (not only_region or only_region == "全部" or region == only_region):
                 p = urlparse(line)
-                if p.scheme in ("http", "https") and p.hostname and re.search(r"\\.m3u8?(?:$|[?#])", p.path + ("?" + p.query if p.query else ""), re.I):
+                if p.scheme in ("http", "https") and p.hostname and re.search(r"\.m3u8?(?:$|[?#])", p.path + ("?" + p.query if p.query else ""), re.I):
                     logo = re.search(r'tvg-logo="([^"]*)"', info)
                     entries.append({"name": (name or p.hostname)[:80], "region": region,
                                     "url": line, "logo": logo.group(1)[:2048] if logo else ""})
