@@ -188,14 +188,9 @@ async def collect_feed(feed_id):
                     # Automatically review and import only public HTTP(S) playlist URLs.
                     validate_feed_url(item["url"])
                     cur = c.execute("""INSERT OR IGNORE INTO collected_candidates
-                        (name,region,url,logo,feed_id,status,created_at) VALUES(?,?,?,?,?,'已导入',?)""",
+                        (name,region,url,logo,feed_id,status,created_at) VALUES(?,?,?,?,?,'待检测',?)""",
                         (item["name"], item["region"], item["url"], item["logo"], feed_id, _now()))
                     if cur.rowcount:
-                        c.execute("""INSERT INTO sources
-                            (name,region,url,logo,allowed_hosts,enabled,status,created_at)
-                            VALUES(?,?,?,?,?,1,'未检测',?)""",
-                            (item["name"], item["region"], item["url"], item["logo"],
-                             json.dumps(hosts, ensure_ascii=False), _now()))
                         added += 1
                 except (ValueError, TypeError):
                     continue
@@ -228,10 +223,44 @@ async def collect_feed(feed_id):
                       (_now(), message, feed_id))
         return {"feed_id": feed_id, "added": 0, "error": message}
 
-async def collect_all():
+async def verify_and_import_candidates():
+    with _db() as c:
+        pending = c.execute("SELECT * FROM collected_candidates WHERE status IN ('待检测','待审核') ORDER BY id").fetchall()
+    checked = available = failed = 0
+    for item in pending:
+        checked += 1
+        try:
+            validate_feed_url(item["url"])
+            body = await _fetch_feed(item["url"])
+            if not body.lstrip().startswith("#EXTM3U"):
+                raise ValueError("响应不是有效的 M3U/M3U8 播放清单")
+            host = urlparse(item["url"]).hostname
+            _public_host(host)
+            hosts = sorted({host.lower().rstrip(".")})
+            with _db() as c:
+                exists = c.execute("SELECT id FROM sources WHERE url=?", (item["url"],)).fetchone()
+                if not exists:
+                    c.execute("""INSERT INTO sources
+                        (name,region,url,logo,allowed_hosts,enabled,status,created_at)
+                        VALUES(?,?,?,?,?,1,'清单可访问',?)""",
+                        (item["name"], item["region"], item["url"], item["logo"],
+                         json.dumps(hosts, ensure_ascii=False), _now()))
+                c.execute("UPDATE collected_candidates SET status='已导入' WHERE id=?", (item["id"],))
+            available += 1
+        except Exception as exc:
+            with _db() as c:
+                c.execute("UPDATE collected_candidates SET status='检测失败' WHERE id=?", (item["id"],))
+            failed += 1
+    return {"checked": checked, "available": available, "failed": failed, "added": available}
+
+
+async def collect_all(progress_callback=None):
     with _db() as c:
         ids = [r[0] for r in c.execute("SELECT id FROM collection_feeds WHERE enabled=1").fetchall()]
+    if progress_callback: progress_callback("扫描收集")
     results = []
     for feed_id in ids:
         results.append(await collect_feed(feed_id))
-    return {"feeds": len(results), "added": sum(x.get("added", 0) for x in results), "results": results}
+    if progress_callback: progress_callback("检测可用性并自动导入")
+    verification = await verify_and_import_candidates()
+    return {"feeds": len(results), **verification, "results": results}
