@@ -157,7 +157,7 @@ async def check_one(sid):
         ms=int((time.monotonic()-start)*1000)
         with db() as c:
             c.execute("""UPDATE sources SET status='分片可访问',status_code=?,latency_ms=?,resolution=?,
-                last_check=?,last_error='',failure_count=0,enabled=1,auto_disabled=0,allowed_hosts=? WHERE id=?""",
+                last_check=?,last_error='',failure_count=0,enabled=CASE WHEN auto_disabled=1 THEN 1 ELSE enabled END,auto_disabled=0,allowed_hosts=? WHERE id=?""",
                 (status,ms,res,now(),json.dumps(sorted(hosts),ensure_ascii=False),sid))
         return {"id":sid,"status":"分片可访问","latency_ms":ms,"resolution":res,"segment_status":segment_status}
     except Exception as e:
@@ -388,7 +388,7 @@ async def check_all(authorization:str|None=Header(default=None),x_admin_token:st
             "auto_disabled":sum(1 for x in results if x["status"]=="连续失败停用"),"results":results}
 @app.get("/playlist.m3u",response_class=PlainTextResponse)
 def playlist(mode:str=Query(default="direct",pattern="^(direct|proxy)$")):
-    with db() as c: rows=c.execute("SELECT * FROM sources WHERE enabled=1 AND status='清单可访问' ORDER BY region,name").fetchall()
+    with db() as c: rows=c.execute("SELECT * FROM sources WHERE enabled=1 AND status='分片可访问' ORDER BY region,name").fetchall()
     lines=["#EXTM3U"]
     for r in rows:
         s=row_dict(r); logo=(' tvg-logo="'+s["logo"]+'"') if s["logo"] else ""
@@ -468,6 +468,6 @@ async function loadCollectorStatus(){try{let d=await api('/api/collector/status'
 async function saveCollectorSettings(){try{let days=Number($('intervalDays').value);if(!Number.isInteger(days)||days<1||days>365)throw Error('请输入 1 至 365 的整数天');await api('/api/collector/settings','POST',{interval_days:days});await loadCollectorStatus();alert('自动扫描间隔已保存：每 '+days+' 天')}catch(e){alert(e.message)}}
 async function addFeed(){try{await api('/api/collector/feeds','POST',{name:$('feedname').value,url:$('feedurl').value,region:$('feedregion').value});$('feedname').value='';$('feedurl').value='';await loadCollector()}catch(e){alert(e.message)}}
 async function delFeed(id){if(!confirm('删除收集来源？'))return;try{await api('/api/collector/feeds/'+id,'DELETE');await loadCollector()}catch(e){alert(e.message)}}
-async function collectNow(){try{let d=await api('/api/collector/run','POST');alert('扫描与检测完成：检测 '+(d.checked||0)+' 个，通过 '+(d.available||0)+' 个，失败 '+(d.failed||0)+' 个；自动导入 '+d.added+' 个频道');await loadCollector();await load();await loadCollectorStatus()}catch(e){alert(e.message)}}
+async function collectNow(){try{let d=await api('/api/collector/run','POST');alert('扫描与检测完成：候选清单检测 '+(d.checked||0)+' 个；第三层分片检测 '+((d.health_check||{}).total||0)+' 个，通过 '+((d.health_check||{}).available||0)+' 个，失败 '+((d.health_check||{}).failed||0)+' 个，自动停用 '+((d.health_check||{}).auto_disabled||0)+' 个；自动导入 '+d.added+' 个频道');await loadCollector();await load();await loadCollectorStatus()}catch(e){alert(e.message)}}
 load();loadCollector();loadCollectorSettings();loadCollectorStatus();setInterval(loadCollectorStatus,5000);
 </script></body></html>"""
