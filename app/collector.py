@@ -6,18 +6,21 @@ import httpx
 DB_PATH = os.getenv("DATABASE_PATH", "/data/hkmtv.db")
 TIMEOUT = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "12"))
 MAX_FEED_BYTES = 8 * 1024 * 1024
-REGIONS = {"香港", "澳门", "台湾"}
+REGIONS = {"中国大陆", "香港", "澳门", "台湾"}
 
 # Built-in public discovery sources; website directories are parsed for M3U links.
 DEFAULT_FEEDS = [
     ("iptv.hacks.tools 目录", "https://iptv.hacks.tools/", "全部"),
+    ("iptv-org 中国大陆", "https://iptv-org.github.io/iptv/countries/cn.m3u", "中国大陆"),
     ("iptv-org 香港", "https://iptv-org.github.io/iptv/countries/hk.m3u", "香港"),
     ("iptv-org 澳门", "https://iptv-org.github.io/iptv/countries/mo.m3u", "澳门"),
     ("iptv-org 台湾", "https://iptv-org.github.io/iptv/countries/tw.m3u", "台湾"),
+    ("Nexonic IPTV 中国大陆", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/cn.m3u", "中国大陆"),
     ("Nexonic IPTV 香港", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/hk.m3u", "香港"),
     ("Nexonic IPTV 澳门", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/mo.m3u", "澳门"),
     ("Nexonic IPTV 台湾", "https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/tw.m3u", "台湾"),
     ("Free-TV IPTV 全球列表", "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8", "全部"),
+    ("Doubo 中国大陆", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/cn.m3u", "中国大陆"),
     ("Doubo 香港", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/hk.m3u", "香港"),
     ("Doubo 澳门", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/mo.m3u", "澳门"),
     ("Doubo 台湾", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/tw.m3u", "台湾"),
@@ -64,6 +67,10 @@ def _region(info, name):
         return "澳门"
     if re.search(r"台湾|臺灣|taiwan|\btw\b|tvg-country=\"?tw", text):
         return "台湾"
+    if re.search(r"中国大陆|中國大陸|中国|中國|china|\bcn\b|tvg-country=\"?cn", text):
+        return "中国大陆"
+    if re.search(r"央视|中央电视台|cctv[- ]?\d|cgtn|北京卫视|东方卫视|湖南卫视|浙江卫视|江苏卫视|广东卫视|深圳卫视|山东卫视|河南卫视|四川卫视|辽宁卫视|安徽卫视|江西卫视|湖北卫视|东南卫视|天津卫视|重庆卫视|黑龙江卫视|吉林卫视|河北卫视|山西卫视|陕西卫视|甘肃卫视|青海卫视|宁夏卫视|新疆卫视|内蒙古卫视|云南卫视|贵州卫视|广西卫视|海南卫视|西藏卫视", text):
+        return "中国大陆"
     return None
 
 def parse_m3u(text, only_region=None):
@@ -77,9 +84,9 @@ def parse_m3u(text, only_region=None):
             name = line.split(",", 1)[1].strip() if "," in line else ""
         elif not line.startswith("#") and line.startswith(("http://", "https://")):
             region = _region(info, name)
-            if region and (not only_region or region == only_region):
+            if region and (not only_region or only_region == "全部" or region == only_region):
                 p = urlparse(line)
-                if p.scheme in ("http", "https") and p.hostname and p.path.lower().endswith((".m3u8", ".m3u")):
+                if p.scheme in ("http", "https") and p.hostname and re.search(r"\\.m3u8?(?:$|[?#])", p.path + ("?" + p.query if p.query else ""), re.I):
                     logo = re.search(r'tvg-logo="([^"]*)"', info)
                     entries.append({"name": (name or p.hostname)[:80], "region": region,
                                     "url": line, "logo": logo.group(1)[:2048] if logo else ""})
