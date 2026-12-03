@@ -25,7 +25,11 @@ def init_db():
         logo TEXT DEFAULT '',user_agent TEXT DEFAULT '',referer TEXT DEFAULT '',allowed_hosts TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1,status TEXT NOT NULL DEFAULT '未检测',status_code INTEGER,
         latency_ms INTEGER,resolution TEXT DEFAULT '',last_check TEXT DEFAULT '',last_error TEXT DEFAULT '',
-        created_at TEXT NOT NULL)""")
+        created_at TEXT NOT NULL,
+        failure_count INTEGER NOT NULL DEFAULT 0, auto_disabled INTEGER NOT NULL DEFAULT 0)""")
+        cols={r[1] for r in c.execute("PRAGMA table_info(sources)").fetchall()}
+        if "failure_count" not in cols: c.execute("ALTER TABLE sources ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0")
+        if "auto_disabled" not in cols: c.execute("ALTER TABLE sources ADD COLUMN auto_disabled INTEGER NOT NULL DEFAULT 0")
 
 def public_ip_check(host):
     try:
@@ -104,20 +108,77 @@ def headers_for(s):
     if s["user_agent"]: h["User-Agent"]=s["user_agent"]
     if s["referer"]: h["Referer"]=s["referer"]
     return h
+async def _fetch_playlist_child(url, hosts, headers):
+    host=(urlparse(url).hostname or "").lower().rstrip(".")
+    if host and host not in hosts:
+        public_ip_check(host)
+        hosts.add(host)
+    data,_,final_url,_=await upstream_bytes(url,hosts,headers,limit=MAX_BYTES)
+    return data.decode("utf-8-sig",errors="replace"),final_url
+
+async def _probe_hls_segment(source, playlist_text, playlist_url, hosts, headers):
+    # Follow one variant level, then request the first media segment. This is a
+    # lightweight real-stream probe, not a guarantee of continuous playback.
+    def first_media_uri(text):
+        for line in text.splitlines():
+            line=line.strip()
+            if line and not line.startswith("#"):
+                return urljoin(playlist_url,line)
+        return ""
+    target=first_media_uri(playlist_text)
+    if not target:
+        raise ValueError("播放清单没有媒体分片地址")
+    if urlparse(target).path.lower().endswith(".m3u8"):
+        child_text,child_url=await _fetch_playlist_child(target,hosts,headers)
+        if not child_text.lstrip().startswith("#EXTM3U"):
+            raise ValueError("HLS 子清单格式无效")
+        playlist_text,playlist_url=child_text,child_url
+        target=first_media_uri(playlist_text)
+        if not target:
+            raise ValueError("HLS 子清单没有媒体分片")
+    host=(urlparse(target).hostname or "").lower().rstrip(".")
+    if host and host not in hosts:
+        public_ip_check(host)
+        hosts.add(host)
+    data,_,_,status=await upstream_bytes(target,hosts,headers,limit=MAX_BYTES)
+    if len(data)<32 or data.lstrip().lower().startswith((b"<!doctype html",b"<html")):
+        raise ValueError("媒体分片响应无效")
+    return status
+
 async def check_one(sid):
     s=get_source(sid); start=time.monotonic()
+    hosts=set(s["allowed_hosts"])
     try:
-        data,h,final_url,status=await upstream_bytes(s["url"],set(s["allowed_hosts"]),headers_for(s))
+        data,h,final_url,status=await upstream_bytes(s["url"],hosts,headers_for(s))
         txt=data.decode("utf-8-sig",errors="replace")
         if not txt.lstrip().startswith("#EXTM3U"): raise ValueError("响应不是有效的 M3U8 播放列表")
+        segment_status=await _probe_hls_segment(s,txt,final_url,hosts,headers_for(s))
         m=re.search(r"RESOLUTION=(\d+x\d+)",txt); res=m.group(1) if m else ("多码率" if "BANDWIDTH=" in txt else "")
         ms=int((time.monotonic()-start)*1000)
-        with db() as c: c.execute("UPDATE sources SET status='清单可访问',status_code=?,latency_ms=?,resolution=?,last_check=?,last_error='' WHERE id=?",(status,ms,res,now(),sid))
-        return {"id":sid,"status":"清单可访问","latency_ms":ms,"resolution":res}
+        with db() as c:
+            c.execute("""UPDATE sources SET status='分片可访问',status_code=?,latency_ms=?,resolution=?,
+                last_check=?,last_error='',failure_count=0,enabled=1,auto_disabled=0,allowed_hosts=? WHERE id=?""",
+                (status,ms,res,now(),json.dumps(sorted(hosts),ensure_ascii=False),sid))
+        return {"id":sid,"status":"分片可访问","latency_ms":ms,"resolution":res,"segment_status":segment_status}
     except Exception as e:
         ms=int((time.monotonic()-start)*1000); msg=str(e)[:500]
-        with db() as c: c.execute("UPDATE sources SET status='不可用',latency_ms=?,last_check=?,last_error=? WHERE id=?",(ms,now(),msg,sid))
-        return {"id":sid,"status":"不可用","error":msg}
+        with db() as c:
+            row=c.execute("SELECT failure_count FROM sources WHERE id=?",(sid,)).fetchone()
+            failures=(row[0] if row else 0)+1
+            auto_off=failures>=3
+            label="连续失败停用" if auto_off else "检测失败"
+            c.execute("""UPDATE sources SET status=?,latency_ms=?,last_check=?,last_error=?,
+                failure_count=?,enabled=CASE WHEN ? THEN 0 ELSE enabled END,
+                auto_disabled=CASE WHEN ? THEN 1 ELSE auto_disabled END WHERE id=?""",
+                (label,ms,now(),msg,failures,int(auto_off),int(auto_off),sid))
+        return {"id":sid,"status":label,"failure_count":failures,"error":msg}
+
+async def check_sources(ids, concurrency=5):
+    sem=asyncio.Semaphore(concurrency)
+    async def run(sid):
+        async with sem:
+            return await check_one(sid)
+    return await asyncio.gather(*(run(sid) for sid in ids))
 
 def enc(url): return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
 def proxy_url(sid,url,playlist=False):
@@ -166,6 +227,16 @@ async def execute_collection():
         collector_state.update(running=True,stage="准备启动",started_at=now(),last_error="")
         try:
             result=await collect_all(lambda stage: collector_state.update(stage=stage))
+            collector_state.update(stage="第三层：检测媒体分片并清理失效频道")
+            with db() as c:
+                ids=[r[0] for r in c.execute("SELECT id FROM sources WHERE enabled=1 OR auto_disabled=1").fetchall()]
+            checks=await check_sources(ids,concurrency=5)
+            result["health_check"]={
+                "total":len(checks),
+                "available":sum(1 for x in checks if x["status"]=="分片可访问"),
+                "failed":sum(1 for x in checks if x["status"]=="检测失败"),
+                "auto_disabled":sum(1 for x in checks if x["status"]=="连续失败停用")
+            }
             collector_state.update(last_result=result,last_error="")
             return result
         except Exception as exc:
@@ -310,9 +381,11 @@ async def check_source(sid:int,authorization:str|None=Header(default=None),x_adm
 @app.post("/api/check-all")
 async def check_all(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
-    with db() as c: ids=[r[0] for r in c.execute("SELECT id FROM sources WHERE enabled=1").fetchall()]
-    results=await asyncio.gather(*(check_one(i) for i in ids))
-    return {"total":len(results),"results":results}
+    with db() as c: ids=[r[0] for r in c.execute("SELECT id FROM sources WHERE enabled=1 OR auto_disabled=1").fetchall()]
+    results=await check_sources(ids,concurrency=5)
+    return {"total":len(results),"available":sum(1 for x in results if x["status"]=="分片可访问"),
+            "failed":sum(1 for x in results if x["status"]=="检测失败"),
+            "auto_disabled":sum(1 for x in results if x["status"]=="连续失败停用"),"results":results}
 @app.get("/playlist.m3u",response_class=PlainTextResponse)
 def playlist(mode:str=Query(default="direct",pattern="^(direct|proxy)$")):
     with db() as c: rows=c.execute("SELECT * FROM sources WHERE enabled=1 AND status='清单可访问' ORDER BY region,name").fetchall()
@@ -376,22 +449,22 @@ HTML=r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta nam
 </style></head><body><h1>📺 HKMTV 全地区直播管理</h1><div class="muted">大陆宽带实测 · HLS/M3U8 · Docker 自托管</div>
 <section class="panel"><b>管理令牌</b><p class="muted">令牌保存在当前浏览器。请先设置 Docker 环境变量 ADMIN_TOKEN。</p><input id="token" type="password" placeholder="输入 ADMIN_TOKEN"><div class="actions"><button onclick="saveToken()">保存令牌</button><button class="secondary" onclick="checkAll()">检测全部</button></div></section>
 <section class="panel"><h3>添加频道</h3><div class="grid"><input id="name" placeholder="频道名称"><select id="region"><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select><input id="url" placeholder="官方 HLS/M3U8 地址 https://..."><input id="logo" placeholder="台标 URL（可选）"><input id="ua" placeholder="User-Agent（可选）"><input id="referer" placeholder="Referer（可选）"><input id="hosts" placeholder="额外允许域名，逗号分隔"></div><div class="actions"><button onclick="addSource()">添加频道</button></div><p class="muted">仅添加你有权使用和转发的直播地址。代理会拦截内网地址；跨 CDN 域名请明确填写允许域名。</p></section>
-<section class="panel"><h3>自动收集直播源</h3><p class="muted">自动扫描间隔可按天设置；通过公开地址和安全校验后自动审核并导入频道库。</p><div class="grid"><input id="feedname" placeholder="来源名称"><input id="feedurl" placeholder="公开 M3U 列表 URL"><select id="feedregion"><option>全部</option><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select></div><div class="actions"><button onclick="addFeed()">添加收集来源</button><button class="secondary" onclick="collectNow()">立即收集</button></div><div class="grid" style="margin-top:14px;align-items:end"><div><label for="intervalDays" class="muted">自动扫描间隔（天，1–365）</label><input id="intervalDays" type="number" min="1" max="365" step="1" value="1"></div><div><button class="secondary" onclick="saveCollectorSettings()">保存扫描间隔</button></div></div><div id="collectorStatus" class="muted" style="margin-top:14px;padding:12px;background:#101a28;border-radius:8px">正在读取扫描状态…</div><div id="feeds" class="muted" style="margin-top:12px">收集来源加载中…</div><p class="muted">运行状态每 5 秒自动刷新；手动扫描与定时扫描共用同一任务，避免重复运行。每次扫描先搜索公开网页与 GitHub IPTV 仓库，再抓取新旧来源；通过可用性检测的频道才自动导入。</p></section>
+<section class="panel"><h3>自动收集直播源</h3><p class="muted">自动扫描间隔可按天设置；通过公开地址和安全校验后自动审核并导入频道库。</p><div class="grid"><input id="feedname" placeholder="来源名称"><input id="feedurl" placeholder="公开 M3U 列表 URL"><select id="feedregion"><option>全部</option><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select></div><div class="actions"><button onclick="addFeed()">添加收集来源</button><button class="secondary" onclick="collectNow()">立即收集</button></div><div class="grid" style="margin-top:14px;align-items:end"><div><label for="intervalDays" class="muted">自动扫描间隔（天，1–365）</label><input id="intervalDays" type="number" min="1" max="365" step="1" value="1"></div><div><button class="secondary" onclick="saveCollectorSettings()">保存扫描间隔</button></div></div><div id="collectorStatus" class="muted" style="margin-top:14px;padding:12px;background:#101a28;border-radius:8px">正在读取扫描状态…</div><div id="feeds" class="muted" style="margin-top:12px">收集来源加载中…</div><p class="muted">运行状态每 5 秒自动刷新；手动扫描与定时扫描共用同一任务，避免重复运行。每次扫描依次执行公开网页/GitHub 发现、来源抓取、候选清单检测、媒体分片检测；连续失败 3 次自动停用，恢复后自动启用。</p></section>
 <section class="panel"><h3>频道列表</h3><div id="summary" class="muted">正在加载…</div><div style="overflow:auto"><table><thead><tr><th>频道</th><th>地区</th><th>状态</th><th class="hide-mobile">耗时/分辨率</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div><div class="actions"><a href="/playlist.m3u?mode=direct">直连 M3U</a><a href="/playlist.m3u?mode=proxy">代理 M3U</a></div></section>
 <script>
 const $=id=>document.getElementById(id);function token(){return localStorage.getItem('hkmtv_token')||''}function saveToken(){localStorage.setItem('hkmtv_token',$('token').value);load()}$('token').value=token();
 async function api(path,method='GET',body){let r=await fetch(path,{method,headers:{'Content-Type':'application/json','X-Admin-Token':token()},body:body?JSON.stringify(body):undefined});let d=await r.json().catch(()=>({detail:r.statusText}));if(!r.ok)throw Error(d.detail||r.statusText);return d}
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-async function load(){try{let a=await api('/api/sources');$('summary').textContent='共 '+a.length+' 个频道；只有“清单可访问”频道会进入 M3U。';$('rows').innerHTML=a.map(s=>'<tr><td>'+esc(s.name)+'</td><td>'+esc(s.region)+'</td><td class="'+(s.status==='清单可访问'?'ok':s.status==='不可用'?'bad':'unknown')+'">'+esc(s.status)+'</td><td class="hide-mobile">'+(s.latency_ms??'-')+' ms / '+esc(s.resolution||'-')+'</td><td><button class="secondary" onclick="checkOne('+s.id+')">检测</button> <button class="danger" onclick="del('+s.id+')">删除</button></td></tr>').join('')||'<tr><td colspan="5">尚未添加频道。不会预置未经验证的直播地址。</td></tr>'}catch(e){$('summary').textContent=e.message}}
+async function load(){try{let a=await api('/api/sources');$('summary').textContent='共 '+a.length+' 个频道；只有“分片可访问”频道会进入 M3U。';$('rows').innerHTML=a.map(s=>'<tr><td>'+esc(s.name)+'</td><td>'+esc(s.region)+'</td><td class="'+(s.status==='分片可访问'?'ok':s.status==='连续失败停用'?'bad':s.status==='检测失败'?'bad':'unknown')+'">'+esc(s.status)+'</td><td class="hide-mobile">'+(s.latency_ms??'-')+' ms / '+esc(s.resolution||'-')+' / 连败 '+(s.failure_count||0)+'</td><td><button class="secondary" onclick="checkOne('+s.id+')">检测</button> <button class="danger" onclick="del('+s.id+')">删除</button></td></tr>').join('')||'<tr><td colspan="5">尚未添加频道。不会预置未经验证的直播地址。</td></tr>'}catch(e){$('summary').textContent=e.message}}
 async function addSource(){try{await api('/api/sources','POST',{name:$('name').value,region:$('region').value,url:$('url').value,logo:$('logo').value,user_agent:$('ua').value,referer:$('referer').value,allowed_hosts:$('hosts').value});['name','url','logo','ua','referer','hosts'].forEach(x=>$(x).value='');await load()}catch(e){alert(e.message)}}
 async function checkOne(id){try{await api('/api/sources/'+id+'/check','POST');await load()}catch(e){alert(e.message)}}
-async function checkAll(){try{let d=await api('/api/check-all','POST');alert('检测完成：'+d.total+' 个频道');await load()}catch(e){alert(e.message)}}
+async function checkAll(){try{let d=await api('/api/check-all','POST');alert('检测完成：'+d.total+' 个频道；分片可访问 '+d.available+' 个，失败 '+d.failed+' 个，自动停用 '+d.auto_disabled+' 个');await load()}catch(e){alert(e.message)}}
 async function del(id){if(!confirm('确定删除这个频道？'))return;try{await api('/api/sources/'+id,'DELETE');await load()}catch(e){alert(e.message)}}
 
 async function loadCollector(){try{let fs=await api('/api/collector/feeds');$('feeds').innerHTML=fs.map(f=>'<div>'+esc(f.name)+'（'+esc(f.region)+'） · 自动导入 '+f.last_count+' 条 · '+esc(f.last_error||f.last_run||'尚未运行')+' <button class="danger" style="width:auto" onclick="delFeed('+f.id+')">删除</button></div>').join('')||'尚未添加来源'}catch(e){$('feeds').textContent=e.message}}
 async function loadCollectorSettings(){try{let d=await api('/api/collector/settings');$('intervalDays').value=d.interval_days}catch(e){$('collectorStatus').textContent=e.message}}
 function fmtTime(v){if(!v)return '暂无';try{return new Date(v).toLocaleString()}catch(e){return v}}
-async function loadCollectorStatus(){try{let d=await api('/api/collector/status');let html='<b>运行状态：</b> '+(d.running?'<span class="ok">● 正在运行</span>':'<span class="unknown">● 空闲，等待下次扫描</span>')+'<br><b>当前阶段：</b> '+esc(d.stage||'空闲')+'<br><b>扫描间隔：</b> '+d.interval_days+' 天<br><b>开始时间：</b> '+fmtTime(d.started_at)+'<br><b>最近完成：</b> '+fmtTime(d.finished_at)+'<br><b>下次自动扫描：</b> '+fmtTime(d.next_run);if(d.last_result)html+='<br><b>上次结果：</b> 新发现 '+((d.last_result.discovery||{}).discovered||0)+' 个地址，新增来源 '+((d.last_result.discovery||{}).new_sources||0)+' 个；扫描 '+d.last_result.feeds+' 个来源；检测 '+(d.last_result.checked||0)+' 个，通过 '+(d.last_result.available||0)+' 个，失败 '+(d.last_result.failed||0)+' 个；自动导入 '+d.last_result.added+' 个频道';if(d.last_error)html+='<br><span class="bad"><b>任务错误：</b> '+esc(d.last_error)+'</span>';$('collectorStatus').innerHTML=html}catch(e){$('collectorStatus').textContent=e.message}}
+async function loadCollectorStatus(){try{let d=await api('/api/collector/status');let html='<b>运行状态：</b> '+(d.running?'<span class="ok">● 正在运行</span>':'<span class="unknown">● 空闲，等待下次扫描</span>')+'<br><b>当前阶段：</b> '+esc(d.stage||'空闲')+'<br><b>扫描间隔：</b> '+d.interval_days+' 天<br><b>开始时间：</b> '+fmtTime(d.started_at)+'<br><b>最近完成：</b> '+fmtTime(d.finished_at)+'<br><b>下次自动扫描：</b> '+fmtTime(d.next_run);if(d.last_result)html+='<br><b>上次结果：</b> 新发现 '+((d.last_result.discovery||{}).discovered||0)+' 个地址，新增来源 '+((d.last_result.discovery||{}).new_sources||0)+' 个；扫描 '+d.last_result.feeds+' 个来源；候选清单检测 '+(d.last_result.checked||0)+' 个，通过 '+(d.last_result.available||0)+' 个；第三层分片检测 '+((d.last_result.health_check||{}).total||0)+' 个，通过 '+((d.last_result.health_check||{}).available||0)+' 个，失败 '+((d.last_result.health_check||{}).failed||0)+' 个，自动停用 '+((d.last_result.health_check||{}).auto_disabled||0)+' 个；自动导入 '+d.last_result.added+' 个频道';if(d.last_error)html+='<br><span class="bad"><b>任务错误：</b> '+esc(d.last_error)+'</span>';$('collectorStatus').innerHTML=html}catch(e){$('collectorStatus').textContent=e.message}}
 async function saveCollectorSettings(){try{let days=Number($('intervalDays').value);if(!Number.isInteger(days)||days<1||days>365)throw Error('请输入 1 至 365 的整数天');await api('/api/collector/settings','POST',{interval_days:days});await loadCollectorStatus();alert('自动扫描间隔已保存：每 '+days+' 天')}catch(e){alert(e.message)}}
 async function addFeed(){try{await api('/api/collector/feeds','POST',{name:$('feedname').value,url:$('feedurl').value,region:$('feedregion').value});$('feedname').value='';$('feedurl').value='';await loadCollector()}catch(e){alert(e.message)}}
 async function delFeed(id){if(!confirm('删除收集来源？'))return;try{await api('/api/collector/feeds/'+id,'DELETE');await loadCollector()}catch(e){alert(e.message)}}
