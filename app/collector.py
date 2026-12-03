@@ -25,6 +25,7 @@ DEFAULT_FEEDS = [
     ("Doubo 澳门", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/mo.m3u", "澳门"),
     ("Doubo 台湾", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/tw.m3u", "台湾"),
     ("PublicM3U 来源目录", "https://publicm3u.com/resources/", "全部"),
+    ("CS3306 IPTV-Sources 多源聚合", "https://raw.githubusercontent.com/cs3306/IPTV-Sources/main/data/output/iptv_collection.m3u", "全部"),
 ]
 
 def _db():
