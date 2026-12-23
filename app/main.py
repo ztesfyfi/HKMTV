@@ -357,7 +357,7 @@ def bulk_headers(p:dict,authorization:str|None=Header(default=None),x_admin_toke
     for key,limit in (("user_agent",512),("referer",2048)):
         if key in p:
             value=str(p[key] or "")
-            if len(value)>limit or "\\r" in value or "\\n" in value:
+            if len(value)>limit or "\r" in value or "\n" in value:
                 raise HTTPException(400,key+" 长度超限或包含非法换行")
             fields[key]=value
     if not fields: raise HTTPException(400,"至少提供 User-Agent 或 Referer")
