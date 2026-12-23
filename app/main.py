@@ -116,7 +116,7 @@ async def _fetch_playlist_child(url, hosts, headers):
     data,_,final_url,_=await upstream_bytes(url,hosts,headers,limit=MAX_BYTES)
     return data.decode("utf-8-sig",errors="replace"),final_url
 
-async def probe_setting(key, default):
+def probe_setting(key, default):
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
         row=c.execute("SELECT value FROM app_settings WHERE key=?",(key,)).fetchone()
