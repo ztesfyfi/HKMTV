@@ -246,10 +246,12 @@ async def verify_and_import_candidates():
     return {"checked": checked, "available": available, "failed": failed, "added": available}
 
 
-async def collect_all(progress_callback=None):
-    if progress_callback: progress_callback("第二层：搜索公开网页与 GitHub 仓库")
-    from .discovery import discover_public_sources
-    discovery = await discover_public_sources()
+async def collect_all(progress_callback=None, mode="all"):
+    discovery = {"discovered": 0, "new_sources": 0, "skipped": True} if mode == "fixed" else None
+    if mode != "fixed":
+        if progress_callback: progress_callback("第二层：搜索公开网页与 GitHub 仓库")
+        from .discovery import discover_public_sources
+        discovery = await discover_public_sources()
     with _db() as c:
         ids = [r[0] for r in c.execute("SELECT id FROM collection_feeds WHERE enabled=1").fetchall()]
     if progress_callback: progress_callback("扫描固定来源与新发现来源")
