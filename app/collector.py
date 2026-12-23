@@ -218,7 +218,7 @@ async def collect_feed(feed_id):
 async def verify_and_import_candidates():
     with _db() as c:
         pending = c.execute("SELECT * FROM collected_candidates WHERE status IN ('待检测','待审核') ORDER BY id").fetchall()
-    checked = available = failed = 0
+    checked = available = failed = added = 0
     for item in pending:
         checked += 1
         try:
@@ -232,24 +232,27 @@ async def verify_and_import_candidates():
             with _db() as c:
                 exists = c.execute("SELECT id FROM sources WHERE url=?", (item["url"],)).fetchone()
                 if not exists:
-                    c.execute("""INSERT INTO sources
+                    cur = c.execute("""INSERT INTO sources
                         (name,region,url,logo,allowed_hosts,enabled,status,created_at)
                         VALUES(?,?,?,?,?,1,'清单可访问',?)""",
                         (item["name"], item["region"], item["url"], item["logo"],
                          json.dumps(hosts, ensure_ascii=False), _now()))
+                    added += cur.rowcount
                 c.execute("UPDATE collected_candidates SET status='已导入' WHERE id=?", (item["id"],))
             available += 1
         except Exception as exc:
             with _db() as c:
                 c.execute("UPDATE collected_candidates SET status='检测失败' WHERE id=?", (item["id"],))
             failed += 1
-    return {"checked": checked, "available": available, "failed": failed, "added": available}
+    return {"checked": checked, "available": available, "failed": failed, "added": added}
 
 
-async def collect_all(progress_callback=None):
-    if progress_callback: progress_callback("第二层：搜索公开网页与 GitHub 仓库")
-    from .discovery import discover_public_sources
-    discovery = await discover_public_sources()
+async def collect_all(progress_callback=None, mode="all"):
+    discovery = {"discovered": 0, "new_sources": 0, "skipped": True} if mode == "fixed" else None
+    if mode != "fixed":
+        if progress_callback: progress_callback("第二层：搜索公开网页与 GitHub 仓库")
+        from .discovery import discover_public_sources
+        discovery = await discover_public_sources()
     with _db() as c:
         ids = [r[0] for r in c.execute("SELECT id FROM collection_feeds WHERE enabled=1").fetchall()]
     if progress_callback: progress_callback("扫描固定来源与新发现来源")
