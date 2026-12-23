@@ -74,9 +74,9 @@ class ProxyStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b"".join(chunks), b"media-segment")
 
     def test_playlist_rewrites_relative_segment_and_uri_attribute_on_cdn_host(self):
-        playlist = """#EXT-X-MAP:URI="init.mp4"
+        playlist = """#EXT-X-MAP:URI="https://cdn.example/init.mp4"
 #EXTINF:6,
-segment001.ts"""
+https://cdn.example/segment001.ts"""
         with patch("app.main.public_ip_check"):
             rewritten = main.rewrite_playlist(
                 playlist, 7, "https://origin.example/path/master.m3u8",
