@@ -9,6 +9,7 @@ class FakeResponse:
     headers = {
         "content-type": "video/mp2t",
         "accept-ranges": "bytes",
+        "content-range": "bytes 0-12/1000",
     }
 
     async def aiter_bytes(self):
@@ -20,6 +21,7 @@ class FakeResponse:
 
 class FakeClient:
     instance = None
+    last_request = None
 
     def __init__(self, *args, **kwargs):
         self.closed = False
@@ -27,7 +29,8 @@ class FakeClient:
         FakeClient.instance = self
 
     def build_request(self, method, url, headers=None):
-        return (method, url, headers)
+        FakeClient.last_request = (method, url, headers)
+        return FakeClient.last_request
 
     async def send(self, request, stream=False):
         return self.response
@@ -52,6 +55,34 @@ class ProxyStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.media_type, "video/mp2t")
         self.assertTrue(FakeClient.instance.response.closed)
         self.assertTrue(FakeClient.instance.closed)
+
+    async def test_range_header_and_content_range_are_forwarded(self):
+        with patch("app.main.httpx.AsyncClient", FakeClient), patch(
+            "app.main.allow_public_url", return_value="https://media.example/video.ts"
+        ):
+            response = await main.stream_response(
+                "https://media.example/video.ts",
+                {"media.example"},
+                {"User-Agent": "HKMTV-Test"},
+                "bytes=100-199",
+            )
+            chunks = [chunk async for chunk in response.body_iterator]
+
+        self.assertEqual(FakeClient.last_request[2]["Range"], "bytes=100-199")
+        self.assertEqual(FakeClient.last_request[2]["User-Agent"], "HKMTV-Test")
+        self.assertEqual(response.headers.get("content-range"), "bytes 0-12/1000")
+        self.assertEqual(b"".join(chunks), b"media-segment")
+
+    def test_playlist_rewrites_relative_segment_and_uri_attribute_on_cdn_host(self):
+        playlist = '#EXT-X-MAP:URI="init.mp4"\\n#EXTINF:6,\\nsegment001.ts'
+        with patch("app.main.public_ip_check"):
+            rewritten = main.rewrite_playlist(
+                playlist, 7, "https://origin.example/path/master.m3u8",
+                {"origin.example"},
+            )
+        self.assertEqual(rewritten.count("/proxy/7?u="), 2)
+        self.assertIn("URI=", rewritten)
+        self.assertNotIn("segment001.ts", rewritten)
 
 
 if __name__ == "__main__":
