@@ -276,13 +276,13 @@ def set_collector_interval_days(days):
         c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
         c.execute("INSERT INTO app_settings(key,value) VALUES('collector_interval_days',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(days),))
 
-async def execute_collection():
+async def execute_collection(mode="all"):
     if collector_lock.locked():
         raise HTTPException(409,"自动收集正在运行，请稍后查看状态")
     async with collector_lock:
         collector_state.update(running=True,stage="准备启动",started_at=now(),last_error="")
         try:
-            result=await collect_all(lambda stage: collector_state.update(stage=stage))
+            result=await collect_all(lambda stage: collector_state.update(stage=stage), mode=mode)
             collector_state.update(stage="第三层：检测媒体分片并清理失效频道")
             with db() as c:
                 ids=[r[0] for r in c.execute("SELECT id FROM sources WHERE enabled=1 OR auto_disabled=1").fetchall()]
@@ -393,6 +393,14 @@ def add_feed(p:FeedIn,authorization:str|None=Header(default=None),x_admin_token:
     except sqlite3.IntegrityError: raise HTTPException(409,"这个收集来源已经存在")
     return {"id":fid,"name":p.name,"url":p.url,"region":p.region}
 
+@app.post("/api/collector/feeds/{feed_id}/enabled")
+def set_feed_enabled(feed_id:int,p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    if not isinstance(p.get("enabled"),bool): raise HTTPException(400,"enabled 必须为布尔值")
+    with db() as c: cur=c.execute("UPDATE collection_feeds SET enabled=? WHERE id=?",(int(p["enabled"]),feed_id))
+    if not cur.rowcount: raise HTTPException(404,"收集来源不存在")
+    return {"id":feed_id,"enabled":p["enabled"]}
+
 @app.delete("/api/collector/feeds/{feed_id}")
 def delete_feed(feed_id:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
@@ -421,9 +429,11 @@ def get_collector_status(authorization:str|None=Header(default=None),x_admin_tok
     return {**collector_state,"interval_days":collector_interval_days()}
 
 @app.post("/api/collector/run")
-async def run_collector(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+async def run_collector(p:dict|None=None,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
-    return await execute_collection()
+    mode=(p or {}).get("mode","all")
+    if mode not in ("all","fixed"): raise HTTPException(400,"mode 必须为 all 或 fixed")
+    return await execute_collection(mode)
 
 @app.get("/api/collector/candidates")
 def list_candidates(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
@@ -639,6 +649,7 @@ async function applyBulkHeaders(){let p={},ids=selectedIds();if($('bulkUA').valu
 async function loadProbeSettings(){try{let d=await api('/api/settings');$('probeTimeout').value=d.timeout_seconds;$('probeRetries').value=d.retries;$('probeDelay').value=d.retry_delay_ms;$('failureThreshold').value=d.failure_threshold}catch(e){toast(e.message,true)}}
 async function saveProbeSettings(){try{let p={timeout_seconds:Number($('probeTimeout').value),retries:Number($('probeRetries').value),retry_delay_ms:Number($('probeDelay').value),failure_threshold:Number($('failureThreshold').value)};await api('/api/settings','POST',p);toast('探测策略已保存')}catch(e){toast(e.message,true)}}
 async function addFeed(){try{await api('/api/collector/feeds','POST',{name:$('feedname').value,url:$('feedurl').value,region:$('feedregion').value});$('feedname').value='';$('feedurl').value='';toast('收集来源已添加');await loadCollector()}catch(e){toast(e.message,true)}}
+async function toggleFeed(id,enabled){try{await api('/api/collector/feeds/'+id+'/enabled','POST',{enabled});toast(enabled?'来源已启用':'来源已停用');await loadCollector()}catch(e){toast(e.message,true)}}
 async function delFeed(id){if(!confirm('删除这个收集来源？'))return;try{await api('/api/collector/feeds/'+id,'DELETE');toast('来源已删除');await loadCollector()}catch(e){toast(e.message,true)}}
 async function loadCollector(){try{let fs=await api('/api/collector/feeds');$('feeds').innerHTML=fs.map(f=>'<div class="feed"><div><b>'+esc(f.name)+'</b><div class="muted">'+esc(f.region)+' · 上次运行 '+esc(time(f.last_run))+' · 新增 '+(f.last_count||0)+(f.last_error?'<br><span style="color:var(--red)">'+esc(f.last_error)+'</span>':'')+'</div></div><button class="danger" onclick="delFeed('+f.id+')">删除</button></div>').join('')||'暂无收集来源'}catch(e){$('feeds').textContent=e.message}}
 async function loadCollectorSettings(){try{$('intervalDays').value=(await api('/api/collector/settings')).interval_days}catch(e){}}
@@ -646,7 +657,7 @@ async function saveCollectorSettings(){try{let days=Number($('intervalDays').val
 function fmt(v){return v?new Date(v).toLocaleString():'暂无'}
 function stageIndex(s){let x=String(s||'').toLowerCase();if(x.includes('发现'))return 0;if(x.includes('来源')||x.includes('扫描'))return 1;if(x.includes('候选')||x.includes('清单'))return 2;if(x.includes('分片')||x.includes('健康'))return 3;if(x.includes('完成'))return 4;return -1}
 async function loadCollectorStatus(){try{let d=await api('/api/collector/status');collectorRunning=!!d.running;$('collectBtn').disabled=collectorRunning;$('collectBtn').textContent=collectorRunning?'运行中…':'立即收集';$('collectTop').disabled=collectorRunning;$('collectTop').textContent=collectorRunning?'收集中…':'立即收集';let ix=stageIndex(d.stage);$('progressBar').style.width=collectorRunning?Math.max(8,(ix+1)*20)+'%':(d.finished_at?'100%':'0%');$('stageSteps').innerHTML=['发现','扫描来源','清单检测','分片检测','完成'].map((x,i)=>'<span class="step '+(i<ix?'done':i===ix?'active':!collectorRunning&&d.finished_at?'done':'')+'">'+x+'</span>').join('');let h='<b>状态：</b> '+(d.running?'<span style="color:var(--green)">运行中</span>':'空闲')+' · <b>当前阶段：</b> '+esc(d.stage||'—')+'<br><b>开始：</b> '+fmt(d.started_at)+' · <b>最近完成：</b> '+fmt(d.finished_at)+'<br><b>下次自动扫描：</b> '+fmt(d.next_run)+' · <b>间隔：</b> '+d.interval_days+' 天';if(d.last_error)h+='<br><span style="color:var(--red)">'+esc(d.last_error)+'</span>';$('collectorStatus').innerHTML=h;$('overviewCollect').textContent=d.last_result?'最近完成 '+fmt(d.finished_at)+'；新增频道 '+(d.last_result.added||0)+'；通过 '+(d.last_result.available||0):'暂无收集记录';let r=d.last_result||{},disc=r.discovery||{},hc=r.health_check||{};$('foundN').textContent=disc.discovered||0;$('addedN').textContent=r.added||0;$('passedN').textContent=hc.available||r.available||0;$('collectFailedN').textContent=(hc.failed||0)+' / '+(hc.auto_disabled||0)}catch(e){$('collectorStatus').textContent=e.message}}
-async function collectNow(){let b=$('collectBtn');b.disabled=true;b.textContent='运行中…';$('collectTop').disabled=true;try{await api('/api/collector/run','POST');toast('收集任务已启动');}catch(e){toast(e.message,true)}finally{await loadCollectorStatus();await loadCollector();await loadSources()}}
+async function collectNow(){let b=$('collectBtn');b.disabled=true;b.textContent='运行中…';$('collectTop').disabled=true;try{await api('/api/collector/run','POST',{mode:$('collectMode').value});toast('收集任务已启动');}catch(e){toast(e.message,true)}finally{await loadCollectorStatus();await loadCollector();await loadSources()}}
 async function loadAll(){await loadSources();await loadProbeSettings();await loadCollectorSettings();await loadCollector();await loadCollectorStatus()}
 refreshAuth();$('directUrl').textContent=urlFor('direct');$('proxyUrl').textContent=urlFor('proxy');loadAll();setInterval(loadCollectorStatus,4000);
 </script></body></html>"""
