@@ -580,7 +580,13 @@ async def proxy(sid:int,u:str,sig:str,pl:int=0,request:Request=None):
             data,h,final_url,status=await upstream_bytes(target,hosts,headers_for(s))
             txt=data.decode("utf-8-sig",errors="replace")
             if not txt.lstrip().startswith("#EXTM3U"): raise ValueError("上游不是有效的 M3U8")
-            return PlainTextResponse(rewrite_playlist(txt,sid,final_url,hosts),
+            rewritten=rewrite_playlist(txt,sid,final_url,hosts)
+            # Segment proxy requests are separate HTTP requests and reload the
+            # persisted source allowlist; retain every CDN host validated here.
+            with db() as c:
+                c.execute("UPDATE sources SET allowed_hosts=? WHERE id=?",
+                          (json.dumps(sorted(hosts),ensure_ascii=False),sid))
+            return PlainTextResponse(rewritten,
                 media_type="application/vnd.apple.mpegurl",headers={"Cache-Control":"no-store"})
         return await stream_response(target,hosts,headers_for(s),request.headers.get("range") if request else None)
     except ValueError as e: raise HTTPException(400,str(e))
