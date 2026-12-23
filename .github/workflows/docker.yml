@@ -24,6 +24,20 @@ jobs:
       - name: Compile Python
         run: python -m py_compile app/main.py app/collector.py app/discovery.py
 
+      - name: Check admin JavaScript syntax
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          source = Path("app/main.py").read_text(encoding="utf-8")
+          html = source.split('HTML=r"""', 1)[1].split('"""', 1)[0]
+          scripts = html.split("<script>", 1)
+          if len(scripts) != 2 or "</script>" not in scripts[1]:
+              raise SystemExit("Admin JavaScript block not found")
+          script = scripts[1].split("</script>", 1)[0]
+          Path("/tmp/hkmtv-admin.js").write_text(script, encoding="utf-8")
+          PY
+          node --check /tmp/hkmtv-admin.js
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
