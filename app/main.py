@@ -534,7 +534,7 @@ def playlist(mode:str=Query(default="direct",pattern="^(direct|proxy)$")):
 async def stream_response(target,hosts,headers,range_header=None):
     client=httpx.AsyncClient(timeout=TIMEOUT,follow_redirects=False,trust_env=False)
     current=target
-    request_headers=dict(headers)
+    request_headers={**headers,"Accept-Encoding":"identity"}
     if range_header:
         request_headers["Range"]=range_header
     try:
