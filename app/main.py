@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from .collector import init_collector_db, validate_feed_url, collect_all
@@ -241,6 +241,13 @@ def proxy_url(sid,url,playlist=False):
     sig=hmac.new(ADMIN_TOKEN.encode(),(str(sid)+"|"+url).encode(),hashlib.sha256).hexdigest()
     is_pl=playlist or urlparse(url).path.lower().endswith((".m3u8",".m3u"))
     return "/proxy/"+str(sid)+"?u="+enc(url)+"&sig="+sig+("&pl=1" if is_pl else "")
+def allow_public_url(url,hosts):
+    host=(urlparse(url).hostname or "").lower().rstrip(".")
+    if host and host not in hosts:
+        public_ip_check(host)
+        hosts.add(host)
+    return validate_url(url,hosts)
+
 def rewrite_playlist(txt,sid,base,hosts):
     out=[]
     for line in txt.splitlines():
@@ -248,13 +255,13 @@ def rewrite_playlist(txt,sid,base,hosts):
         if not st: out.append(line); continue
         if st.startswith("#"):
             def repl(m):
-                raw=m.group(2)
-                if raw.startswith("data:"): return m.group(0)
-                target=urljoin(base,raw); validate_url(target,hosts)
-                return m.group(1)+proxy_url(sid,target)+m.group(3)
-            out.append(re.sub(r'(URI=")([^"]+)(")',repl,line))
+                raw=m.group(3)
+                if raw.lower().startswith("data:"): return m.group(0)
+                target=urljoin(base,raw); allow_public_url(target,hosts)
+                return m.group(1)+m.group(2)+proxy_url(sid,target)+m.group(4)
+            out.append(re.sub(r'(URI=)(["\'])([^"\']+)(["\'])',repl,line))
         else:
-            target=urljoin(base,st); validate_url(target,hosts); out.append(proxy_url(sid,target))
+            target=urljoin(base,st); allow_public_url(target,hosts); out.append(proxy_url(sid,target))
     return "\n".join(out)+"\n"
 
 COLLECTOR_DEFAULT_DAYS=1
@@ -524,13 +531,16 @@ def playlist(mode:str=Query(default="direct",pattern="^(direct|proxy)$")):
         lines.append('#EXTINF:-1 tvg-name="'+s["name"]+'"'+logo+' group-title="'+s["region"]+'",'+s["name"])
         lines.append(proxy_url(s["id"],s["url"],True) if mode=="proxy" else s["url"])
     return "\n".join(lines)+"\n"
-async def stream_response(target,hosts,headers):
+async def stream_response(target,hosts,headers,range_header=None):
     client=httpx.AsyncClient(timeout=TIMEOUT,follow_redirects=False,trust_env=False)
     current=target
+    request_headers={**headers,"Accept-Encoding":"identity"}
+    if range_header:
+        request_headers["Range"]=range_header
     try:
         for _ in range(5):
-            validate_url(current,hosts)
-            req=client.build_request("GET",current,headers=headers)
+            allow_public_url(current,hosts)
+            req=client.build_request("GET",current,headers=request_headers)
             r=await client.send(req,stream=True)
             if r.status_code in (301,302,303,307,308):
                 loc=r.headers.get("location"); await r.aclose()
@@ -539,6 +549,10 @@ async def stream_response(target,hosts,headers):
             if r.status_code>=400:
                 status=r.status_code; await r.aclose()
                 raise ValueError("上游返回 HTTP "+str(status))
+            response_headers={"Cache-Control":"no-store"}
+            for name in ("accept-ranges","content-range"):
+                if r.headers.get(name):
+                    response_headers["Accept-Ranges" if name=="accept-ranges" else "Content-Range"]=r.headers[name]
             async def body():
                 try:
                     async for chunk in r.aiter_bytes(): yield chunk
@@ -546,14 +560,14 @@ async def stream_response(target,hosts,headers):
                     await r.aclose(); await client.aclose()
             return StreamingResponse(body(),status_code=r.status_code,
                 media_type=r.headers.get("content-type","application/octet-stream"),
-                headers={"Cache-Control":"no-store","Accept-Ranges":r.headers.get("accept-ranges","none")})
+                headers=response_headers)
         raise ValueError("上游重定向次数过多")
     except Exception:
         await client.aclose()
         raise
 
 @app.get("/proxy/{sid}")
-async def proxy(sid:int,u:str,sig:str,pl:int=0):
+async def proxy(sid:int,u:str,sig:str,pl:int=0,request:Request=None):
     s=get_source(sid)
     if not s["enabled"]: raise HTTPException(403,"频道已停用")
     try:
@@ -568,7 +582,7 @@ async def proxy(sid:int,u:str,sig:str,pl:int=0):
             if not txt.lstrip().startswith("#EXTM3U"): raise ValueError("上游不是有效的 M3U8")
             return PlainTextResponse(rewrite_playlist(txt,sid,final_url,hosts),
                 media_type="application/vnd.apple.mpegurl",headers={"Cache-Control":"no-store"})
-        return await stream_response(target,hosts,headers_for(s))
+        return await stream_response(target,hosts,headers_for(s),request.headers.get("range") if request else None)
     except ValueError as e: raise HTTPException(400,str(e))
     except httpx.HTTPError as e: raise HTTPException(502,"上游请求失败："+str(e)[:200])
 
