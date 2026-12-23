@@ -39,7 +39,53 @@ class FakeClient:
         self.closed = True
 
 
+
+class RedirectResponse:
+    def __init__(self, status_code, url, headers=None, content=b"#EXTM3U"):
+        self.status_code = status_code
+        self.url = url
+        self.headers = headers or {}
+        self.content = content
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError("HTTP error")
+
+
+class RedirectClient:
+    def __init__(self, *args, **kwargs):
+        self.calls = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    async def get(self, url, headers=None):
+        self.calls.append(url)
+        if len(self.calls) == 1:
+            return RedirectResponse(302, url, {"location": "https://cdn.example/master.m3u8"})
+        return RedirectResponse(200, url, content=b"#EXTM3U\\n#EXTINF:-1,Test\\nsegment.ts")
+
+
 class ProxyStreamingTests(unittest.IsolatedAsyncioTestCase):
+
+    async def test_playlist_fetch_allows_public_cdn_redirect(self):
+        hosts = {"origin.example"}
+        with patch("app.main.httpx.AsyncClient", RedirectClient), patch(
+            "app.main.public_ip_check"
+        ):
+            body, _, final_url, status = await main.upstream_bytes(
+                "https://origin.example/master.m3u8", hosts, {}
+            )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(final_url, "https://cdn.example/master.m3u8")
+        self.assertIn("cdn.example", hosts)
+        self.assertTrue(body.startswith(b"#EXTM3U"))
+
+
     async def test_non_playlist_proxy_returns_streaming_response(self):
         with patch("app.main.httpx.AsyncClient", FakeClient), patch(
             "app.main.allow_public_url", return_value="https://media.example/video.ts"
