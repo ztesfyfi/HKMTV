@@ -478,6 +478,25 @@ def add_source(p:SourceIn,authorization:str|None=Header(default=None),x_admin_to
         (p.name,p.region,p.url,p.logo,p.user_agent,p.referer,json.dumps(hosts),int(p.enabled),now()))
         sid=cur.lastrowid
     return get_source(sid)
+@app.put("/api/sources/{sid}")
+def update_source(sid:int,p:SourceIn,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    if p.region not in REGIONS: raise HTTPException(400,"地区必须为中国大陆、香港、澳门或台湾")
+    try:
+        hosts=host_set(p.url,p.allowed_hosts); validate_url(p.url,set(hosts))
+    except Exception as e: raise HTTPException(400,str(e))
+    with db() as c:
+        old=c.execute("SELECT url FROM sources WHERE id=?",(sid,)).fetchone()
+        if not old: raise HTTPException(404,"频道不存在")
+        changed=old["url"]!=p.url
+        c.execute("""UPDATE sources SET name=?,region=?,url=?,logo=?,user_agent=?,referer=?,allowed_hosts=?,enabled=?,
+            status=CASE WHEN ? THEN '未检测' ELSE status END,
+            failure_count=CASE WHEN ? THEN 0 ELSE failure_count END,
+            auto_disabled=CASE WHEN ? THEN 0 ELSE auto_disabled END WHERE id=?""",
+            (p.name,p.region,p.url,p.logo,p.user_agent,p.referer,json.dumps(hosts),int(p.enabled),
+             int(changed),int(changed),int(changed),sid))
+    return get_source(sid)
+
 @app.delete("/api/sources/{sid}")
 def delete_source(sid:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
@@ -613,7 +632,7 @@ HTML=r"""<!doctype html>
 <div class="panel"><h2>探测策略</h2><div class="grid"><div class="field"><label>分片超时（秒，2–60）</label><input id="probeTimeout" type="number" min="2" max="60" value="8"></div><div class="field"><label>重试次数（0–5）</label><input id="probeRetries" type="number" min="0" max="5" value="2"></div><div class="field"><label>重试间隔（毫秒）</label><input id="probeDelay" type="number" min="0" max="5000" value="500"></div><div class="field"><label>连续失败停用阈值（1–20）</label><input id="failureThreshold" type="number" min="1" max="20" value="3"></div></div><div class="actions"><button onclick="saveProbeSettings()">保存探测策略</button></div></div>
 <div class="panel"><h2>批量请求头</h2><div class="grid"><input id="bulkUA" placeholder="自定义 User-Agent（留空不修改）"><input id="bulkReferer" placeholder="自定义 Referer（留空不修改）"></div><div class="actions"><button onclick="applyBulkHeaders()">应用到全部频道</button></div><p class="muted">在频道管理中先勾选频道，可选择仅对选中频道批量设置；也可在此应用到全部。</p></div>
 <div class="panel"><h2>自动扫描计划</h2><div class="grid"><div class="field"><label>自动扫描间隔（天，1–365）</label><input id="intervalDays" type="number" min="1" max="365" value="1"></div></div><div class="actions"><button class="secondary" onclick="saveCollectorSettings()">保存扫描间隔</button></div></div></section>
-<div id="toast" class="toast"></div></div>
+<dialog id="editDialog" style="background:#172334;color:#edf3fb;border:1px solid #40516a;border-radius:14px;width:min(620px,calc(100vw - 24px));padding:20px"><h3>编辑频道</h3><input id="editId" type="hidden"><div class="grid"><input id="editName" placeholder="频道名称"><select id="editRegion"><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select><input id="editUrl" placeholder="HLS/M3U8 地址"><input id="editLogo" placeholder="台标 URL"><input id="editUA" placeholder="User-Agent"><input id="editReferer" placeholder="Referer"><input id="editHosts" placeholder="额外允许域名，逗号分隔"></div><div class="actions"><button type="button" onclick="saveEdit()">保存修改</button><button type="button" class="secondary" onclick="document.getElementById('editDialog').close()">取消</button></div></dialog><div id="toast" class="toast"></div></div>
 <script>
 const $=id=>document.getElementById(id);let allSources=[],filtered=[],selected=new Set(),page=1,collectorRunning=false,toastTimer;
 function token(){return localStorage.getItem('hkmtv_token')||''}
@@ -633,7 +652,7 @@ async function loadSources(){try{allSources=await api('/api/sources');renderSumm
 function renderSummary(){let a=allSources;$('totalN').textContent=a.length;$('availableN').textContent=a.filter(x=>x.status==='分片可访问').length;$('failedN').textContent=a.filter(x=>['检测失败','复检失败'].includes(x.status)).length;$('disabledN').textContent=a.filter(x=>x.auto_disabled||x.status==='连续失败停用').length}
 function applyFilters(){let q=$('search').value.trim().toLowerCase(),reg=$('regionFilter').value,st=$('statusFilter').value,en=$('enabledFilter').value;filtered=allSources.filter(s=>(!q||s.name.toLowerCase().includes(q))&&(!reg||s.region===reg)&&(!st||statusType(s)===st)&&(!en||String(Number(s.enabled))===en));let sort=$('sortBy').value;filtered.sort((a,b)=>sort==='latency'?(a.latency_ms??1e12)-(b.latency_ms??1e12):sort==='checked'?String(b.last_check||'').localeCompare(String(a.last_check||'')):sort==='failures'?(b.failure_count||0)-(a.failure_count||0):a.name.localeCompare(b.name,'zh-CN'));page=1;renderChannels()}
 function time(v){if(!v)return'—';let d=new Date(v);return isNaN(d)?v:d.toLocaleString()}
-function channelActions(s){return '<div class="rowactions"><button class="secondary" onclick="checkOne('+s.id+')">检测</button><button class="ghost" onclick="toggleSource('+s.id+','+(!s.enabled)+')">'+(s.enabled?'停用':'启用')+'</button><button class="danger" onclick="del('+s.id+')">删除</button></div>'}
+function channelActions(s){return '<div class="rowactions"><button class="secondary" onclick="checkOne('+s.id+')">检测</button><button class="ghost" onclick="openEdit('+s.id+')">编辑</button><button class="ghost" onclick="toggleSource('+s.id+','+(!s.enabled)+')">'+(s.enabled?'停用':'启用')+'</button><button class="danger" onclick="del('+s.id+')">删除</button></div>'}
 function renderChannels(){let size=Number($('pageSize').value),pages=Math.max(1,Math.ceil(filtered.length/size));page=Math.min(page,pages);let items=filtered.slice((page-1)*size,page*size);$('pageInfo').textContent='共 '+filtered.length+' 条 · 第 '+page+' / '+pages+' 页';$('rows').innerHTML=items.map(s=>'<tr><td><input type="checkbox" style="width:auto" '+(selected.has(s.id)?'checked':'')+' onchange="selectOne('+s.id+',this.checked)"></td><td>'+esc(s.name)+'</td><td>'+esc(s.region)+'</td><td>'+statusHtml(s)+'</td><td>'+(s.latency_ms??'—')+' ms</td><td>'+esc(s.resolution||'—')+'</td><td>'+(s.failure_count||0)+'</td><td>'+esc(time(s.last_check))+'</td><td>'+channelActions(s)+'</td></tr>').join('');$('channelCards').innerHTML=items.map(s=>'<article class="channel-card"><div class="channel-head"><b>'+esc(s.name)+'</b>'+statusHtml(s)+'</div><div class="channel-meta">'+esc(s.region)+' · '+(s.latency_ms??'—')+' ms · '+esc(s.resolution||'未知分辨率')+'<br>连续失败 '+(s.failure_count||0)+' 次 · '+esc(time(s.last_check))+'<br>'+(s.enabled?'已启用':'已停用')+'</div>'+channelActions(s)+'<label class="inline" style="margin-top:10px"><input type="checkbox" style="width:auto" '+(selected.has(s.id)?'checked':'')+' onchange="selectOne('+s.id+',this.checked)"> 选择</label></article>').join('')||'<div class="empty">还没有频道，点击“立即收集”或手动添加。</div>';let ids=items.map(x=>x.id);$('selectAll').checked=ids.length>0&&ids.every(x=>selected.has(x))}
 function changePage(n){let pages=Math.max(1,Math.ceil(filtered.length/Number($('pageSize').value)));page=Math.max(1,Math.min(pages,page+n));renderChannels()}
 function selectOne(id,on){on?selected.add(id):selected.delete(id);renderChannels()}
@@ -641,6 +660,8 @@ function toggleAll(on){let size=Number($('pageSize').value),items=filtered.slice
 function selectedIds(){return [...selected]}
 async function runBulk(){let action=$('bulkAction').value,ids=selectedIds();if(!action)return toast('请先选择批量操作',true);if(!ids.length)return toast('请先勾选频道',true);if(action==='headers'){switchTab('settings');$('bulkUA').focus();return toast('请求头可应用到所选 '+ids.length+' 个频道')}if(action==='delete'&&!confirm('确定删除选中的 '+ids.length+' 个频道？此操作不可撤销。'))return;try{let d=await api('/api/sources/bulk','POST',{action,source_ids:ids});selected.clear();toast(action==='check'?'批量检测完成':action==='delete'?'已删除 '+d.deleted+' 个频道':'已更新 '+d.updated+' 个频道');await loadSources()}catch(e){toast(e.message,true)}}
 async function toggleSource(id,enabled){try{await api('/api/sources/'+id+'/enabled','POST',{enabled});toast(enabled?'频道已启用':'频道已停用');await loadSources()}catch(e){toast(e.message,true)}}
+function openEdit(id){let s=allSources.find(x=>x.id===id);if(!s)return;$('editId').value=id;$('editName').value=s.name;$('editRegion').value=s.region;$('editUrl').value=s.url;$('editLogo').value=s.logo||'';$('editUA').value=s.user_agent||'';$('editReferer').value=s.referer||'';$('editHosts').value=(s.allowed_hosts||[]).join(',');$('editDialog').showModal()}
+async function saveEdit(){let id=Number($('editId').value);try{await api('/api/sources/'+id,'PUT',{name:$('editName').value,region:$('editRegion').value,url:$('editUrl').value,logo:$('editLogo').value,user_agent:$('editUA').value,referer:$('editReferer').value,allowed_hosts:$('editHosts').value,enabled:true});$('editDialog').close();toast('频道信息已更新');await loadSources()}catch(e){toast(e.message,true)}}
 async function addSource(){try{await api('/api/sources','POST',{name:$('newName').value,region:$('newRegion').value,url:$('newUrl').value,logo:$('newLogo').value,user_agent:$('newUA').value,referer:$('newReferer').value,allowed_hosts:$('newHosts').value});['newName','newUrl','newLogo','newUA','newReferer','newHosts'].forEach(k=>$(k).value='');toast('频道已添加，等待检测');await loadSources()}catch(e){toast(e.message,true)}}
 async function checkOne(id){try{let d=await api('/api/sources/'+id+'/check','POST');toast(d.status+(d.error?'：'+d.error:''),d.status!=='分片可访问');await loadSources()}catch(e){toast(e.message,true)}}
 async function checkAll(){let b=$('checkTop');b.disabled=true;b.textContent='检测中…';try{let d=await api('/api/check-all','POST');toast('检测完成：可用 '+d.available+'，失败 '+d.failed+'，自动停用 '+d.auto_disabled);await loadSources()}catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='检测全部'}}
