@@ -42,7 +42,7 @@ class FakeClient:
 class ProxyStreamingTests(unittest.IsolatedAsyncioTestCase):
     async def test_non_playlist_proxy_returns_streaming_response(self):
         with patch("app.main.httpx.AsyncClient", FakeClient), patch(
-            "app.main.validate_url", return_value="https://media.example/video.ts"
+            "app.main.allow_public_url", return_value="https://media.example/video.ts"
         ):
             response = await main.stream_response(
                 "https://media.example/video.ts",
