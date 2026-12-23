@@ -347,7 +347,7 @@ def update_settings(p:dict,authorization:str|None=Header(default=None),x_admin_t
             try: value=int(p[key])
             except Exception: raise HTTPException(400,key+" 必须是整数")
             if value<low or value>high: raise HTTPException(400,key+" 超出允许范围")
-            set_probe_setting({"timeout_seconds":"probe_timeout_seconds"}.get(key,key),value)
+            set_probe_setting({"timeout_seconds":"probe_timeout_seconds","retries":"probe_retries","retry_delay_ms":"probe_retry_delay_ms"}.get(key,key),value)
     return probe_config()
 
 @app.post("/api/sources/bulk-headers")
