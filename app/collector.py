@@ -24,6 +24,13 @@ DEFAULT_FEEDS = [
     ("Doubo 台湾", "https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/tw.m3u", "台湾"),
     ("PublicM3U 来源目录", "https://publicm3u.com/resources/", "全部"),
     ("CS3306 IPTV-Sources 多源聚合", "https://raw.githubusercontent.com/cs3306/IPTV-Sources/main/data/output/iptv_collection.m3u", "全部"),
+    ("Guovin IPTV-API IPv4", "https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/ipv4/result.m3u", "全部"),
+    ("fanmingming 综合频道", "https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/index.m3u", "全部"),
+    ("vbskycn IPv4 直播源", "https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u", "全部"),
+    ("YueChan APTV", "https://raw.githubusercontent.com/YueChan/Live/main/APTV.m3u", "全部"),
+    ("YanG-1989 聚合源", "https://raw.githubusercontent.com/YanG-1989/m3u/main/Gather.m3u", "全部"),
+    ("cupid940322 中国频道", "https://raw.githubusercontent.com/cupid940322/iptv-playlist/main/china.m3u8", "中国大陆"),
+    ("ralph2009 每日清洗源", "https://cdn.jsdelivr.net/gh/ralph2009/live@main/output/live.m3u", "全部"),
 ]
 
 def _db():
