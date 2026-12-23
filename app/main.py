@@ -88,7 +88,7 @@ async def upstream_bytes(url,hosts,headers,limit=MAX_BYTES):
     current=url
     async with httpx.AsyncClient(timeout=TIMEOUT,follow_redirects=False,trust_env=False) as client:
         for _ in range(5):
-            validate_url(current,hosts)
+            allow_public_url(current,hosts)
             r=await client.get(current,headers=headers)
             if r.status_code in (301,302,303,307,308):
                 loc=r.headers.get("location")
