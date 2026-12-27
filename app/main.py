@@ -89,14 +89,20 @@ async def upstream_bytes(url,hosts,headers,limit=MAX_BYTES):
     async with httpx.AsyncClient(timeout=TIMEOUT,follow_redirects=False,trust_env=False) as client:
         for _ in range(5):
             allow_public_url(current,hosts)
-            r=await client.get(current,headers=headers)
-            if r.status_code in (301,302,303,307,308):
-                loc=r.headers.get("location")
-                if not loc: raise ValueError("上游重定向缺少 Location")
-                current=urljoin(str(r.url),loc); continue
-            r.raise_for_status()
-            if len(r.content)>limit: raise ValueError("上游响应超过大小限制")
-            return r.content,r.headers,str(r.url),r.status_code
+            async with client.stream("GET",current,headers=headers) as r:
+                if r.status_code in (301,302,303,307,308):
+                    loc=r.headers.get("location")
+                    if not loc: raise ValueError("上游重定向缺少 Location")
+                    current=urljoin(str(r.url),loc)
+                    continue
+                r.raise_for_status()
+                chunks=[]
+                total=0
+                async for chunk in r.aiter_bytes():
+                    total+=len(chunk)
+                    if total>limit: raise ValueError("上游响应超过大小限制")
+                    chunks.append(chunk)
+                return b"".join(chunks),r.headers,str(r.url),r.status_code
     raise ValueError("上游重定向次数过多")
 
 def get_source(sid):
