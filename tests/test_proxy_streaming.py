@@ -62,9 +62,23 @@ class RedirectResponse:
         self.headers = headers or {}
         self.content = content
 
+    async def aiter_bytes(self):
+        yield self.content
+
     def raise_for_status(self):
         if self.status_code >= 400:
             raise RuntimeError("HTTP error")
+
+
+class ResponseContext:
+    def __init__(self, response):
+        self.response = response
+
+    async def __aenter__(self):
+        return self.response
+
+    async def __aexit__(self, *args):
+        self.response.closed = True
 
 
 class RedirectClient:
@@ -77,11 +91,13 @@ class RedirectClient:
     async def __aexit__(self, *args):
         return None
 
-    async def get(self, url, headers=None):
+    def stream(self, method, url, headers=None):
         self.calls.append(url)
         if len(self.calls) == 1:
-            return RedirectResponse(302, url, {"location": "https://cdn.example/master.m3u8"})
-        return RedirectResponse(200, url, content=b"#EXTM3U\\n#EXTINF:-1,Test\\nsegment.ts")
+            response = RedirectResponse(302, url, {"location": "https://cdn.example/master.m3u8"})
+        else:
+            response = RedirectResponse(200, url, content=b"#EXTM3U\\n#EXTINF:-1,Test\\nsegment.ts")
+        return ResponseContext(response)
 
 
 class ProxyStreamingTests(unittest.IsolatedAsyncioTestCase):
@@ -100,6 +116,43 @@ class ProxyStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("cdn.example", hosts)
         self.assertTrue(body.startswith(b"#EXTM3U"))
 
+
+    async def test_playlist_size_limit_is_enforced_during_streaming(self):
+        class OversizedResponse:
+            status_code = 200
+            url = "https://origin.example/list.m3u8"
+            headers = {}
+            closed = False
+
+            async def aiter_bytes(self):
+                yield b"1234"
+                yield b"5678"
+
+            def raise_for_status(self):
+                return None
+
+        response = OversizedResponse()
+
+        class OversizedClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            def stream(self, method, url, headers=None):
+                return ResponseContext(response)
+
+        with patch("app.main.httpx.AsyncClient", OversizedClient), patch(
+            "app.main.allow_public_url", return_value="https://origin.example/list.m3u8"
+        ), patch("app.main.MAX_BYTES", 5):
+            with self.assertRaisesRegex(ValueError, "超过大小限制"):
+                await main.upstream_bytes("https://origin.example/list.m3u8", {"origin.example"}, {})
+
+        self.assertTrue(response.closed)
 
     async def test_non_playlist_proxy_returns_streaming_response(self):
         with patch("app.main.httpx.AsyncClient", FakeClient), patch(
