@@ -150,7 +150,7 @@ class ProxyStreamingTests(unittest.IsolatedAsyncioTestCase):
             "app.main.allow_public_url", return_value="https://origin.example/list.m3u8"
         ), patch("app.main.MAX_BYTES", 5):
             with self.assertRaisesRegex(ValueError, "超过大小限制"):
-                await main.upstream_bytes("https://origin.example/list.m3u8", {"origin.example"}, {})
+                await main.upstream_bytes("https://origin.example/list.m3u8", {"origin.example"}, {}, limit=5)
 
         self.assertTrue(response.closed)
 
