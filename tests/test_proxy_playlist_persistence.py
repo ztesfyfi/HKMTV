@@ -1,4 +1,6 @@
 import unittest
+import httpx
+from fastapi import HTTPException
 from unittest.mock import patch
 
 from app import main
@@ -19,6 +21,33 @@ class FakeDB:
 
 
 class ProxyPlaylistPersistenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_playlist_proxy_preserves_upstream_http_status(self):
+        source = {
+            "id": 10,
+            "enabled": True,
+            "allowed_hosts": ["origin.example"],
+            "user_agent": "",
+            "referer": "",
+        }
+        target = "https://origin.example/master.m3u8"
+        signature = main.hmac.new(
+            main.ADMIN_TOKEN.encode(),
+            ("10|" + target).encode(),
+            main.hashlib.sha256,
+        ).hexdigest()
+        request = httpx.Request("GET", target)
+        response = httpx.Response(416, headers={"content-range": "bytes */50"}, request=request)
+        error = httpx.HTTPStatusError("range not satisfiable", request=request, response=response)
+
+        with patch("app.main.get_source", return_value=source), patch(
+            "app.main.validate_url", return_value=target
+        ), patch("app.main.upstream_bytes", side_effect=error):
+            with self.assertRaises(HTTPException) as caught:
+                await main.proxy(10, main.enc(target), signature, pl=1)
+
+        self.assertEqual(caught.exception.status_code, 416)
+        self.assertEqual(caught.exception.headers.get("Content-Range"), "bytes */50")
+
     async def test_proxy_persists_hosts_discovered_while_rewriting_playlist(self):
         writes = []
         source = {

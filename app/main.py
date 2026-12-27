@@ -601,6 +601,13 @@ async def proxy(sid:int,u:str,sig:str,pl:int=0,request:Request=None):
                 media_type="application/vnd.apple.mpegurl",headers={"Cache-Control":"no-store"})
         return await stream_response(target,hosts,headers_for(s),request.headers.get("range") if request else None)
     except ValueError as e: raise HTTPException(400,str(e))
+    except httpx.HTTPStatusError as e:
+        status=e.response.status_code
+        error_headers={}
+        for name in ("accept-ranges","content-range","retry-after"):
+            if e.response.headers.get(name):
+                error_headers[{"accept-ranges":"Accept-Ranges","content-range":"Content-Range","retry-after":"Retry-After"}[name]]=e.response.headers[name]
+        raise HTTPException(status_code=status,detail="上游返回 HTTP "+str(status),headers=error_headers)
     except httpx.HTTPError as e: raise HTTPException(502,"上游请求失败："+str(e)[:200])
 
 
