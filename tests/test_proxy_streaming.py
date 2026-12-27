@@ -40,6 +40,21 @@ class FakeClient:
 
 
 
+class FakeErrorResponse(FakeResponse):
+    status_code = 416
+    headers = {
+        "content-type": "text/plain",
+        "accept-ranges": "bytes",
+        "content-range": "bytes */1000",
+    }
+
+
+class FakeErrorClient(FakeClient):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.response = FakeErrorResponse()
+
+
 class RedirectResponse:
     def __init__(self, status_code, url, headers=None, content=b"#EXTM3U"):
         self.status_code = status_code
@@ -118,6 +133,36 @@ class ProxyStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(FakeClient.last_request[2]["User-Agent"], "HKMTV-Test")
         self.assertEqual(response.headers.get("content-range"), "bytes 0-12/1000")
         self.assertEqual(b"".join(chunks), b"media-segment")
+
+    async def test_upstream_http_status_and_range_headers_are_preserved(self):
+        from fastapi import HTTPException
+
+        with patch("app.main.httpx.AsyncClient", FakeErrorClient), patch(
+            "app.main.allow_public_url", return_value="https://media.example/video.ts"
+        ):
+            with self.assertRaises(HTTPException) as caught:
+                await main.stream_response(
+                    "https://media.example/video.ts",
+                    {"media.example"},
+                    {},
+                    "bytes=2000-3000",
+                )
+
+        self.assertEqual(caught.exception.status_code, 416)
+        self.assertEqual(caught.exception.headers.get("Content-Range"), "bytes */1000")
+        self.assertTrue(FakeClient.instance.response.closed)
+        self.assertTrue(FakeClient.instance.closed)
+
+    def test_nested_playlist_proxy_url_preserves_query_and_playlist_flag(self):
+        from urllib.parse import unquote
+        import base64
+
+        nested = "https://cdn.example/variant.m3u8?token=a%2Fb&quality=hd"
+        proxied = main.proxy_url(7, nested)
+        encoded = proxied.split("u=", 1)[1].split("&sig=", 1)[0]
+        decoded = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
+        self.assertEqual(decoded, nested)
+        self.assertIn("&pl=1", proxied)
 
     def test_playlist_rewrites_relative_segment_and_uri_attribute_on_cdn_host(self):
         playlist = """#EXT-X-MAP:URI="https://cdn.example/init.mp4"
