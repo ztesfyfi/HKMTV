@@ -547,8 +547,13 @@ async def stream_response(target,hosts,headers,range_header=None):
                 if not loc: raise ValueError("上游重定向缺少 Location")
                 current=urljoin(current,loc); continue
             if r.status_code>=400:
-                status=r.status_code; await r.aclose()
-                raise ValueError("上游返回 HTTP "+str(status))
+                status=r.status_code
+                error_headers={}
+                for name in ("accept-ranges","content-range","retry-after"):
+                    if r.headers.get(name):
+                        error_headers[{"accept-ranges":"Accept-Ranges","content-range":"Content-Range","retry-after":"Retry-After"}[name]]=r.headers[name]
+                await r.aclose()
+                raise HTTPException(status_code=status,detail="上游返回 HTTP "+str(status),headers=error_headers)
             response_headers={"Cache-Control":"no-store"}
             for name in ("accept-ranges","content-range"):
                 if r.headers.get(name):
