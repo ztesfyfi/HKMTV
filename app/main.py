@@ -235,11 +235,21 @@ async def check_one(sid):
                 (stored_status,ms,now(),msg,failures,int(auto_off),int(auto_off),sid))
         return {"id":sid,"status":label,"failure_count":failures,"error":msg}
 
-async def check_sources(ids, concurrency=5):
+async def check_sources(ids, concurrency=5, progress_callback=None, cancel_event=None):
     sem=asyncio.Semaphore(concurrency)
+    completed=0
     async def run(sid):
+        nonlocal completed
+        if cancel_event is not None and cancel_event.is_set():
+            return {"id":sid,"status":"已取消"}
         async with sem:
-            return await check_one(sid)
+            if cancel_event is not None and cancel_event.is_set():
+                return {"id":sid,"status":"已取消"}
+            result=await check_one(sid)
+            completed+=1
+            if progress_callback:
+                progress_callback(result,completed,len(ids))
+            return result
     return await asyncio.gather(*(run(sid) for sid in ids))
 
 def enc(url): return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
@@ -273,6 +283,30 @@ def rewrite_playlist(txt,sid,base,hosts):
 COLLECTOR_DEFAULT_DAYS=1
 collector_state={"running":False,"stage":"空闲","started_at":"","finished_at":"","last_result":None,"last_error":"","next_run":""}
 collector_lock=asyncio.Lock()
+check_state={"running":False,"total":0,"completed":0,"available":0,"failed":0,"auto_disabled":0,
+             "cancelled":False,"started_at":"","finished_at":"","results":[]}
+check_cancel_event=None
+check_task=None
+
+async def run_check_all():
+    global check_cancel_event
+    event=asyncio.Event()
+    check_cancel_event=event
+    with db() as c:
+        ids=[r[0] for r in c.execute("SELECT id FROM sources WHERE enabled=1 OR auto_disabled=1").fetchall()]
+    check_state.update(running=True,total=len(ids),completed=0,available=0,failed=0,auto_disabled=0,
+                       cancelled=False,started_at=now(),finished_at="",results=[])
+    def on_progress(result,completed,total):
+        check_state["completed"]=completed
+        check_state["results"].append(result)
+        if result["status"]=="分片可访问": check_state["available"]+=1
+        elif result["status"]=="连续失败停用": check_state["auto_disabled"]+=1
+        elif result["status"] in ("检测失败","复检失败"): check_state["failed"]+=1
+    try:
+        await check_sources(ids,concurrency=5,progress_callback=on_progress,cancel_event=event)
+    finally:
+        check_state.update(running=False,cancelled=event.is_set(),finished_at=now())
+        check_cancel_event=None
 
 def collector_interval_days():
     with db() as c:
@@ -522,12 +556,26 @@ async def check_source(sid:int,authorization:str|None=Header(default=None),x_adm
     admin(authorization,x_admin_token); return await check_one(sid)
 @app.post("/api/check-all")
 async def check_all(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    global check_task
     admin(authorization,x_admin_token)
-    with db() as c: ids=[r[0] for r in c.execute("SELECT id FROM sources WHERE enabled=1 OR auto_disabled=1").fetchall()]
-    results=await check_sources(ids,concurrency=5)
-    return {"total":len(results),"available":sum(1 for x in results if x["status"]=="分片可访问"),
-            "failed":sum(1 for x in results if x["status"] in ("检测失败","复检失败")),
-            "auto_disabled":sum(1 for x in results if x["status"]=="连续失败停用"),"results":results}
+    if check_state["running"]: raise HTTPException(409,"检测任务正在运行")
+    check_task=asyncio.create_task(run_check_all())
+    return {"started":True}
+
+@app.get("/api/check-all/status")
+def check_all_status(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    return {k:v for k,v in check_state.items() if k!="results"} | {
+        "errors":[x for x in check_state["results"] if x.get("error")]
+    }
+
+@app.post("/api/check-all/cancel")
+def cancel_check_all(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    if not check_state["running"] or check_cancel_event is None:
+        raise HTTPException(409,"当前没有正在运行的检测任务")
+    check_cancel_event.set()
+    return {"cancel_requested":True}
 @app.get("/playlist.m3u",response_class=PlainTextResponse)
 def playlist(mode:str=Query(default="direct",pattern="^(direct|proxy)$")):
     with db() as c: rows=c.execute("SELECT * FROM sources WHERE enabled=1 AND status IN ('分片可访问','复检失败') ORDER BY region,name").fetchall()
@@ -654,6 +702,7 @@ HTML=r"""<!doctype html>
 @media(max-width:760px){.shell{padding:10px 12px 35px}.topbar{margin:-10px -12px 12px;padding:10px 12px;gap:9px}.brand{font-size:16px}.auth{display:none}.top-actions{width:100%;margin:0}.top-actions button{flex:1;padding:9px 6px;font-size:12px}.tabs{top:105px}.stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.stat{padding:12px}.stat .n{font-size:24px}.filters{grid-template-columns:1fr 1fr}.filters input{grid-column:1/-1}.toolbar{top:151px}.tablewrap{display:none}.cards{display:grid}.panel{padding:13px}.linkbox{align-items:flex-start}.feed{align-items:flex-start}.feed button{padding:7px 9px}}
 </style></head><body><div class="shell">
 <header class="topbar"><div class="brand">📺 HKMTV</div><div class="auth" id="authState">未登录</div><div class="top-actions"><button id="collectTop" onclick="collectNow()">立即收集</button><button class="secondary" id="checkTop" onclick="checkAll()">检测全部</button><button class="secondary" onclick="copyLink('direct')">复制订阅地址</button></div></header>
+<div class="panel hide" id="checkProgressPanel" style="margin-top:12px"><div style="display:flex;justify-content:space-between;gap:10px;align-items:center"><b id="checkProgressText">正在检测…</b><button class="danger" id="cancelCheckBtn" onclick="cancelCheckAll()">取消检测</button></div><div class="progress"><i id="checkProgressBar"></i></div><div class="muted" id="checkProgressDetail">等待开始</div></div>
 <nav class="tabs"><button class="tab active" data-tab="overview">概览</button><button class="tab" data-tab="channels">频道管理</button><button class="tab" data-tab="collector">自动收集</button><button class="tab" data-tab="settings">设置</button></nav>
 <section class="view active" id="overview"><div class="stats"><div class="stat"><div class="n" id="totalN">—</div><div class="k">总频道</div></div><div class="stat good"><div class="n" id="availableN">—</div><div class="k">分片可访问</div></div><div class="stat fail"><div class="n" id="failedN">—</div><div class="k">失败 / 待复检</div></div><div class="stat off"><div class="n" id="disabledN">—</div><div class="k">自动停用</div></div></div>
 <div class="panel"><h2>订阅地址</h2><div class="muted">只有启用且通过分片检测的频道会进入订阅。</div><div class="linkbox"><b>直连</b><code id="directUrl"></code><button onclick="copyLink('direct')">复制</button></div><div class="linkbox"><b>代理</b><code id="proxyUrl"></code><button class="secondary" onclick="copyLink('proxy')">复制</button></div></div>
@@ -703,7 +752,9 @@ function openEdit(id){let s=allSources.find(x=>x.id===id);if(!s)return;$('editId
 async function saveEdit(){let id=Number($('editId').value);try{await api('/api/sources/'+id,'PUT',{name:$('editName').value,region:$('editRegion').value,url:$('editUrl').value,logo:$('editLogo').value,user_agent:$('editUA').value,referer:$('editReferer').value,allowed_hosts:$('editHosts').value,enabled:$('editEnabled').checked});$('editDialog').close();toast('频道信息已更新');await loadSources()}catch(e){toast(e.message,true)}}
 async function addSource(){try{await api('/api/sources','POST',{name:$('newName').value,region:$('newRegion').value,url:$('newUrl').value,logo:$('newLogo').value,user_agent:$('newUA').value,referer:$('newReferer').value,allowed_hosts:$('newHosts').value});['newName','newUrl','newLogo','newUA','newReferer','newHosts'].forEach(k=>$(k).value='');toast('频道已添加，等待检测');await loadSources()}catch(e){toast(e.message,true)}}
 async function checkOne(id){try{let d=await api('/api/sources/'+id+'/check','POST');toast(d.status+(d.error?'：'+d.error:''),d.status!=='分片可访问');await loadSources()}catch(e){toast(e.message,true)}}
-async function checkAll(){let b=$('checkTop');b.disabled=true;b.textContent='检测中…';try{let d=await api('/api/check-all','POST');toast('检测完成：可用 '+d.available+'，失败 '+d.failed+'，自动停用 '+d.auto_disabled);await loadSources()}catch(e){toast(e.message,true)}finally{b.disabled=false;b.textContent='检测全部'}}
+async function checkAll(){let b=$('checkTop');b.disabled=true;b.textContent='启动中…';$('checkProgressPanel').classList.remove('hide');try{await api('/api/check-all','POST');toast('检测任务已启动');await pollCheckAll()}catch(e){toast(e.message,true);b.disabled=false;b.textContent='检测全部'}}
+async function pollCheckAll(){while(true){let d=await api('/api/check-all/status');let pct=d.total?Math.round(d.completed/d.total*100):100;$('checkProgressBar').style.width=pct+'%';$('checkProgressText').textContent=d.running?'检测进度 '+d.completed+' / '+d.total:(d.cancelled?'检测已取消':'检测完成');$('checkProgressDetail').textContent='可用 '+d.available+' · 失败 '+d.failed+' · 自动停用 '+d.auto_disabled+(d.cancelled?' · 未完成 '+Math.max(0,d.total-d.completed):'');$('checkTop').disabled=!!d.running;$('checkTop').textContent=d.running?'检测中…':'检测全部';$('cancelCheckBtn').disabled=!d.running;if(!d.running){await loadSources();let reasons=(d.errors||[]).slice(0,3).map(x=>'#'+x.id+' '+(x.error||x.status)).join('；');toast((d.cancelled?'已取消':'检测完成')+'：已检查 '+d.completed+'/'+d.total+'，可用 '+d.available+'，失败 '+d.failed+'，自动停用 '+d.auto_disabled+(reasons?'。失败原因：'+reasons:''),d.failed>0);break}await new Promise(resolve=>setTimeout(resolve,900))}}
+async function cancelCheckAll(){try{await api('/api/check-all/cancel','POST');$('cancelCheckBtn').disabled=true;toast('已请求取消，正在结束当前检测')}catch(e){toast(e.message,true)}}
 async function del(id){if(!confirm('确定删除这个频道？'))return;try{await api('/api/sources/'+id,'DELETE');selected.delete(id);toast('频道已删除');await loadSources()}catch(e){toast(e.message,true)}}
 function showError(id){let s=allSources.find(x=>x.id===id);if(s)toast(s.last_error?'最近错误：'+s.last_error:'暂无错误记录')}
 async function applyBulkHeaders(){let p={},ids=selectedIds();if($('bulkUA').value.trim())p.user_agent=$('bulkUA').value;if($('bulkReferer').value.trim())p.referer=$('bulkReferer').value;if(!Object.keys(p).length)return toast('请至少填写一个请求头',true);if(ids.length)p.source_ids=ids;try{let d=await api('/api/sources/bulk-headers','POST',p);toast('已更新 '+d.updated+' 个频道请求头');$('bulkUA').value='';$('bulkReferer').value=''}catch(e){toast(e.message,true)}}
@@ -719,6 +770,6 @@ function fmt(v){return v?new Date(v).toLocaleString():'暂无'}
 function stageIndex(s){let x=String(s||'').toLowerCase();if(x.includes('扫描固定来源')||x.includes('扫描来源'))return 1;if(x.includes('搜索公开网页')||x.includes('发现'))return 0;if(x.includes('检测可用性')||x.includes('候选')||x.includes('清单'))return 2;if(x.includes('第三层')||x.includes('分片')||x.includes('健康'))return 3;if(x.includes('完成'))return 4;return -1}
 async function loadCollectorStatus(){try{let d=await api('/api/collector/status');collectorRunning=!!d.running;$('collectBtn').disabled=collectorRunning;$('collectBtn').textContent=collectorRunning?'运行中…':'立即收集';$('collectTop').disabled=collectorRunning;$('collectTop').textContent=collectorRunning?'收集中…':'立即收集';let ix=stageIndex(d.stage);$('progressBar').style.width=collectorRunning?Math.max(8,(ix+1)*20)+'%':(d.finished_at?'100%':'0%');$('stageSteps').innerHTML=['发现','扫描来源','清单检测','分片检测','完成'].map((x,i)=>'<span class="step '+(i<ix?'done':i===ix?'active':!collectorRunning&&d.finished_at?'done':'')+'">'+x+'</span>').join('');let h='<b>状态：</b> '+(d.running?'<span style="color:var(--green)">运行中</span>':'空闲')+' · <b>当前阶段：</b> '+esc(d.stage||'—')+'<br><b>开始：</b> '+fmt(d.started_at)+' · <b>最近完成：</b> '+fmt(d.finished_at)+'<br><b>下次自动扫描：</b> '+fmt(d.next_run)+' · <b>间隔：</b> '+d.interval_days+' 天';if(d.last_error)h+='<br><span style="color:var(--red)">'+esc(d.last_error)+'</span>';$('collectorStatus').innerHTML=h;$('overviewCollect').textContent=d.last_result?'最近完成 '+fmt(d.finished_at)+'；新增频道 '+(d.last_result.added||0)+'；分片通过 '+((d.last_result.health_check||{}).available||0)+'；失败 '+((d.last_result.health_check||{}).failed||0):'暂无收集记录';let r=d.last_result||{},disc=r.discovery||{},hc=r.health_check||{};$('foundN').textContent=disc.new_sources||0;$('addedN').textContent=r.added||0;$('passedN').textContent=hc.available??r.available??0;$('collectFailedN').textContent=hc.failed||0;$('autoDisabledN').textContent=hc.auto_disabled||0;let errors=(r.results||[]).filter(x=>x.error),channelErrors=hc.errors||[];let discoveryErrors=disc.errors||[];$('collectFailureList').innerHTML=[...errors.map(x=>'<div class="feed"><b>'+esc(x.feed_id?'来源 #'+x.feed_id:'来源')+'</b><span style="color:var(--red)">'+esc(x.error)+'</span></div>'),...channelErrors.map(x=>'<div class="feed"><b>频道 #'+esc(x.id)+'</b><span style="color:var(--red)">'+esc(x.error)+'</span></div>'),...discoveryErrors.map(x=>'<div class="feed"><b>自动发现</b><span style="color:var(--red)">'+esc(x)+'</span></div>')].join('')||'暂无失败记录';$('collectFailures').classList.toggle('hide',!errors.length&&!channelErrors.length&&!discoveryErrors.length)}catch(e){$('collectorStatus').textContent=e.message}}
 async function collectNow(){let b=$('collectBtn');b.disabled=true;b.textContent='运行中…';$('collectTop').disabled=true;try{await api('/api/collector/run','POST',{mode:$('collectMode').value});toast('收集任务已启动');}catch(e){toast(e.message,true)}finally{await loadCollectorStatus();await loadCollector();await loadSources()}}
-async function loadAll(){await loadSources();await loadProbeSettings();await loadCollectorSettings();await loadCollector();await loadCollectorStatus()}
+async function loadAll(){await loadSources();await loadProbeSettings();await loadCollectorSettings();await loadCollector();await loadCollectorStatus();try{let d=await api('/api/check-all/status');if(d.running){$('checkProgressPanel').classList.remove('hide');$('checkTop').disabled=true;$('checkTop').textContent='检测中…';pollCheckAll()}}catch(e){}}
 refreshAuth();$('directUrl').textContent=urlFor('direct');$('proxyUrl').textContent=urlFor('proxy');loadAll();setInterval(loadCollectorStatus,4000);
 </script></body></html>"""
