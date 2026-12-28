@@ -292,18 +292,21 @@ async def run_check_all():
     global check_cancel_event
     event=asyncio.Event()
     check_cancel_event=event
-    with db() as c:
-        ids=[r[0] for r in c.execute("SELECT id FROM sources WHERE enabled=1 OR auto_disabled=1").fetchall()]
-    check_state.update(running=True,total=len(ids),completed=0,available=0,failed=0,auto_disabled=0,
+    check_state.update(running=True,total=0,completed=0,available=0,failed=0,auto_disabled=0,
                        cancelled=False,started_at=now(),finished_at="",results=[])
-    def on_progress(result,completed,total):
-        check_state["completed"]=completed
-        check_state["results"].append(result)
-        if result["status"]=="分片可访问": check_state["available"]+=1
-        elif result["status"]=="连续失败停用": check_state["auto_disabled"]+=1
-        elif result["status"] in ("检测失败","复检失败"): check_state["failed"]+=1
     try:
+        with db() as c:
+            ids=[r[0] for r in c.execute("SELECT id FROM sources WHERE enabled=1 OR auto_disabled=1").fetchall()]
+        check_state["total"]=len(ids)
+        def on_progress(result,completed,total):
+            check_state["completed"]=completed
+            check_state["results"].append(result)
+            if result["status"]=="分片可访问": check_state["available"]+=1
+            elif result["status"]=="连续失败停用": check_state["auto_disabled"]+=1
+            elif result["status"] in ("检测失败","复检失败"): check_state["failed"]+=1
         await check_sources(ids,concurrency=5,progress_callback=on_progress,cancel_event=event)
+    except Exception as exc:
+        check_state["error"]=str(exc)[:500]
     finally:
         check_state.update(running=False,cancelled=event.is_set(),finished_at=now())
         check_cancel_event=None
@@ -559,6 +562,7 @@ async def check_all(authorization:str|None=Header(default=None),x_admin_token:st
     global check_task
     admin(authorization,x_admin_token)
     if check_state["running"]: raise HTTPException(409,"检测任务正在运行")
+    check_state.update(running=True,error="")
     check_task=asyncio.create_task(run_check_all())
     return {"started":True}
 
