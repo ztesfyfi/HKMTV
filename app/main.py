@@ -383,6 +383,44 @@ def health(): return {"ok":True,"service":"HKMTV"}
 @app.get("/",response_class=HTMLResponse)
 def home(): return HTML
 
+@app.get("/api/region-rules")
+def get_region_rules(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    with db() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT keyword,region FROM region_keyword_rules ORDER BY priority,id"
+        ).fetchall()]
+
+@app.post("/api/region-rules")
+def update_region_rules(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
+    admin(authorization,x_admin_token)
+    rules=p.get("rules")
+    if not isinstance(rules,list) or len(rules)>100:
+        raise HTTPException(400,"rules 必须是最多 100 条的数组")
+    normalized=[]
+    seen=set()
+    for item in rules:
+        if not isinstance(item,dict):
+            raise HTTPException(400,"每条规则必须包含 keyword 和 region")
+        keyword=str(item.get("keyword","")).strip()
+        region=item.get("region")
+        if not keyword or len(keyword)>80 or "\n" in keyword or "\r" in keyword:
+            raise HTTPException(400,"关键词不能为空、不能换行且最多 80 个字符")
+        if region not in REGIONS:
+            raise HTTPException(400,"规则地区必须为中国大陆、香港、澳门或台湾")
+        key=keyword.casefold()
+        if key in seen:
+            raise HTTPException(400,"关键词不能重复："+keyword)
+        seen.add(key)
+        normalized.append((keyword,region,len(normalized)))
+    with db() as c:
+        c.execute("DELETE FROM region_keyword_rules")
+        c.executemany(
+            "INSERT INTO region_keyword_rules(keyword,region,priority) VALUES(?,?,?)",
+            normalized,
+        )
+    return {"count":len(normalized),"rules":[{"keyword":k,"region":r} for k,r,_ in normalized]}
+
 @app.get("/api/settings")
 def get_settings(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
@@ -735,6 +773,7 @@ HTML=r"""<!doctype html>
 <div class="panel"><h3>订阅地址</h3><div class="linkbox"><b>直连</b><code>/playlist.m3u?mode=direct</code><button onclick="copyLink('direct')">复制</button></div><div class="linkbox"><b>代理</b><code>/playlist.m3u?mode=proxy</code><button class="secondary" onclick="copyLink('proxy')">复制</button></div></div></section>
 <section class="view" id="settings"><div class="panel"><h2>管理令牌</h2><div id="loginState" class="muted">未登录</div><div class="grid" id="tokenEntry"><input id="token" type="password" placeholder="输入 Docker 环境变量 ADMIN_TOKEN"></div><div class="actions"><button onclick="saveToken()">登录 / 保存令牌</button><button class="secondary" onclick="logout()">退出登录</button></div><p class="muted">令牌保存在当前浏览器本地；退出后会清除本地令牌。</p></div>
 <div class="panel"><h2>探测策略</h2><div class="grid"><div class="field"><label>分片超时（秒，2–60）</label><input id="probeTimeout" type="number" min="2" max="60" value="8"></div><div class="field"><label>重试次数（0–5）</label><input id="probeRetries" type="number" min="0" max="5" value="2"></div><div class="field"><label>重试间隔（毫秒）</label><input id="probeDelay" type="number" min="0" max="5000" value="500"></div><div class="field"><label>连续失败停用阈值（1–20）</label><input id="failureThreshold" type="number" min="1" max="20" value="3"></div></div><div class="actions"><button onclick="saveProbeSettings()">保存探测策略</button></div></div>
+<div class="panel"><h2>地区关键词强制映射</h2><p class="muted">每行一条规则，格式：关键词=地区。按从上到下优先匹配；命中后覆盖自动地区识别。示例：凤凰卫视=香港</p><textarea id="regionRules" rows="6" placeholder="凤凰卫视=香港&#10;CCTV=中国大陆" style="width:100%;min-height:130px"></textarea><div class="actions"><button onclick="saveRegionRules()">保存地区映射</button></div></div>
 <div class="panel"><h2>批量请求头</h2><div class="grid"><input id="bulkUA" placeholder="自定义 User-Agent（留空不修改）"><input id="bulkReferer" placeholder="自定义 Referer（留空不修改）"></div><div class="actions"><button onclick="applyBulkHeaders()">应用到所选频道（未选择时全部）</button></div><p class="muted">在频道管理中先勾选频道，可选择仅对选中频道批量设置；也可在此应用到全部。</p></div>
 <div class="panel"><h2>自动扫描计划</h2><div class="grid"><div class="field"><label>自动扫描间隔（天，1–365）</label><input id="intervalDays" type="number" min="1" max="365" value="1"></div></div><div class="actions"><button class="secondary" onclick="saveCollectorSettings()">保存扫描间隔</button></div></div></section>
 <dialog id="bulkResultDialog" style="background:#172334;color:#edf3fb;border:1px solid #40516a;border-radius:14px;width:min(620px,calc(100vw - 24px));padding:20px"><h3>批量操作结果</h3><p id="bulkResultSummary" class="muted"></p><div id="bulkResultItems" style="max-height:50vh;overflow:auto"></div><div class="actions"><button type="button" onclick="document.getElementById('bulkResultDialog').close()">关闭</button></div></dialog><dialog id="editDialog" style="background:#172334;color:#edf3fb;border:1px solid #40516a;border-radius:14px;width:min(620px,calc(100vw - 24px));padding:20px"><h3>编辑频道</h3><input id="editId" type="hidden"><div class="grid"><input id="editName" placeholder="频道名称"><select id="editRegion"><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select><input id="editUrl" placeholder="HLS/M3U8 地址"><input id="editLogo" placeholder="台标 URL"><input id="editUA" placeholder="User-Agent"><input id="editReferer" placeholder="Referer"><input id="editHosts" placeholder="额外允许域名，逗号分隔"><label class="inline"><input id="editEnabled" type="checkbox" style="width:auto"> 启用频道</label></div><div class="actions"><button type="button" onclick="saveEdit()">保存修改</button><button type="button" class="secondary" onclick="document.getElementById('editDialog').close()">取消</button></div></dialog><div id="toast" class="toast"></div></div>
@@ -776,7 +815,9 @@ async function cancelCheckAll(){try{await api('/api/check-all/cancel','POST');$(
 async function del(id){if(!confirm('确定删除这个频道？'))return;try{await api('/api/sources/'+id,'DELETE');selected.delete(id);toast('频道已删除');await loadSources()}catch(e){toast(e.message,true)}}
 function showError(id){let s=allSources.find(x=>x.id===id);if(s)toast(s.last_error?'最近错误：'+s.last_error:'暂无错误记录')}
 async function applyBulkHeaders(){let p={},ids=selectedIds();if($('bulkUA').value.trim())p.user_agent=$('bulkUA').value;if($('bulkReferer').value.trim())p.referer=$('bulkReferer').value;if(!Object.keys(p).length)return toast('请至少填写一个请求头',true);if(ids.length)p.source_ids=ids;try{let d=await api('/api/sources/bulk-headers','POST',p);toast('已更新 '+d.updated+' 个频道请求头');$('bulkUA').value='';$('bulkReferer').value=''}catch(e){toast(e.message,true)}}
-async function loadProbeSettings(){try{let d=await api('/api/settings');$('probeTimeout').value=d.timeout_seconds;$('probeRetries').value=d.retries;$('probeDelay').value=d.retry_delay_ms;$('failureThreshold').value=d.failure_threshold}catch(e){toast(e.message,true)}}
+async function loadProbeSettings(){try{let d=await api('/api/settings');$('probeTimeout').value=d.timeout_seconds;$('probeRetries').value=d.retries;$('probeDelay').value=d.retry_delay_ms;$('failureThreshold').value=d.failure_threshold;await loadRegionRules()}catch(e){toast(e.message,true)}}
+async function loadRegionRules(){try{let rules=await api('/api/region-rules');$('regionRules').value=rules.map(x=>x.keyword+'='+x.region).join('\n')}catch(e){toast(e.message,true)}}
+async function saveRegionRules(){try{let rules=$('regionRules').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean).map(line=>{let i=line.lastIndexOf('=');if(i<=0)throw Error('规则格式错误：'+line);return {keyword:line.slice(0,i).trim(),region:line.slice(i+1).trim()}});let d=await api('/api/region-rules','POST',{rules});toast('已保存 '+d.count+' 条地区映射规则')}catch(e){toast(e.message,true)}}
 async function saveProbeSettings(){try{let p={timeout_seconds:Number($('probeTimeout').value),retries:Number($('probeRetries').value),retry_delay_ms:Number($('probeDelay').value),failure_threshold:Number($('failureThreshold').value)};await api('/api/settings','POST',p);toast('探测策略已保存')}catch(e){toast(e.message,true)}}
 async function addFeed(){try{await api('/api/collector/feeds','POST',{name:$('feedname').value,url:$('feedurl').value,region:$('feedregion').value});$('feedname').value='';$('feedurl').value='';toast('收集来源已添加');await loadCollector()}catch(e){toast(e.message,true)}}
 async function toggleFeed(id,enabled){try{await api('/api/collector/feeds/'+id+'/enabled','POST',{enabled});toast(enabled?'来源已启用':'来源已停用');await loadCollector()}catch(e){toast(e.message,true)}}
