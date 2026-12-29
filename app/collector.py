@@ -123,7 +123,13 @@ def init_collector_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL UNIQUE,
             region TEXT NOT NULL DEFAULT '全部', enabled INTEGER NOT NULL DEFAULT 1,
             last_run TEXT DEFAULT '', last_count INTEGER NOT NULL DEFAULT 0,
-            last_error TEXT DEFAULT '', created_at TEXT NOT NULL)""")
+            last_error TEXT DEFAULT '', created_at TEXT NOT NULL,
+            source_type TEXT NOT NULL DEFAULT 'fixed')""")
+        feed_cols={r[1] for r in c.execute("PRAGMA table_info(collection_feeds)").fetchall()}
+        if "source_type" not in feed_cols:
+            c.execute("ALTER TABLE collection_feeds ADD COLUMN source_type TEXT NOT NULL DEFAULT 'fixed'")
+        # Older releases stored discovered feeds without a type marker.
+        c.execute("UPDATE collection_feeds SET source_type='discovery' WHERE name LIKE '网页发现：%' OR name LIKE 'GitHub发现：%'")
         c.execute("""CREATE TABLE IF NOT EXISTS collected_candidates(
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, region TEXT NOT NULL,
             url TEXT NOT NULL UNIQUE, logo TEXT DEFAULT '', feed_id INTEGER,
@@ -134,7 +140,7 @@ def init_collector_db():
             try:
                 validate_feed_url(url)
                 c.execute("""INSERT OR IGNORE INTO collection_feeds
-                    (name,url,region,enabled,created_at) VALUES(?,?,?,1,?)""",
+                    (name,url,region,enabled,created_at,source_type) VALUES(?,?,?,1,?,'fixed')""",
                     (name, url, region, _now()))
             except Exception:
                 # A transient DNS issue must not prevent startup.
@@ -215,9 +221,18 @@ async def collect_feed(feed_id):
                       (_now(), message, feed_id))
         return {"feed_id": feed_id, "added": 0, "error": message}
 
-async def verify_and_import_candidates():
+async def verify_and_import_candidates(feed_ids=None):
     with _db() as c:
-        pending = c.execute("SELECT * FROM collected_candidates WHERE status IN ('待检测','待审核') ORDER BY id").fetchall()
+        if feed_ids is None:
+            pending = c.execute("SELECT * FROM collected_candidates WHERE status IN ('待检测','待审核') ORDER BY id").fetchall()
+        elif not feed_ids:
+            pending = []
+        else:
+            marks = ",".join("?" for _ in feed_ids)
+            pending = c.execute(
+                "SELECT * FROM collected_candidates WHERE status IN ('待检测','待审核') AND feed_id IN (" + marks + ") ORDER BY id",
+                tuple(feed_ids),
+            ).fetchall()
     checked = available = failed = added = 0
     for item in pending:
         checked += 1
@@ -254,11 +269,14 @@ async def collect_all(progress_callback=None, mode="all"):
         from .discovery import discover_public_sources
         discovery = await discover_public_sources()
     with _db() as c:
-        ids = [r[0] for r in c.execute("SELECT id FROM collection_feeds WHERE enabled=1").fetchall()]
+        if mode == "fixed":
+            ids = [r[0] for r in c.execute("SELECT id FROM collection_feeds WHERE enabled=1 AND source_type='fixed'").fetchall()]
+        else:
+            ids = [r[0] for r in c.execute("SELECT id FROM collection_feeds WHERE enabled=1").fetchall()]
     if progress_callback: progress_callback("扫描固定来源与新发现来源")
     results = []
     for feed_id in ids:
         results.append(await collect_feed(feed_id))
     if progress_callback: progress_callback("检测可用性并自动导入")
-    verification = await verify_and_import_candidates()
+    verification = await verify_and_import_candidates(feed_ids=ids if mode == "fixed" else None)
     return {"feeds": len(results), "discovery": discovery, **verification, "results": results}

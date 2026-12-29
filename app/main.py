@@ -439,7 +439,7 @@ def add_feed(p:FeedIn,authorization:str|None=Header(default=None),x_admin_token:
     except Exception as e: raise HTTPException(400,str(e))
     try:
         with db() as c:
-            cur=c.execute("INSERT INTO collection_feeds(name,url,region,created_at) VALUES(?,?,?,?)",(p.name,p.url,p.region,now()))
+            cur=c.execute("INSERT INTO collection_feeds(name,url,region,created_at,source_type) VALUES(?,?,?,?, 'fixed')",(p.name,p.url,p.region,now()))
             fid=cur.lastrowid
     except sqlite3.IntegrityError: raise HTTPException(409,"这个收集来源已经存在")
     return {"id":fid,"name":p.name,"url":p.url,"region":p.region}
@@ -767,7 +767,7 @@ async function saveProbeSettings(){try{let p={timeout_seconds:Number($('probeTim
 async function addFeed(){try{await api('/api/collector/feeds','POST',{name:$('feedname').value,url:$('feedurl').value,region:$('feedregion').value});$('feedname').value='';$('feedurl').value='';toast('收集来源已添加');await loadCollector()}catch(e){toast(e.message,true)}}
 async function toggleFeed(id,enabled){try{await api('/api/collector/feeds/'+id+'/enabled','POST',{enabled});toast(enabled?'来源已启用':'来源已停用');await loadCollector()}catch(e){toast(e.message,true)}}
 async function delFeed(id){if(!confirm('删除这个收集来源？'))return;try{await api('/api/collector/feeds/'+id,'DELETE');toast('来源已删除');await loadCollector()}catch(e){toast(e.message,true)}}
-async function loadCollector(){try{let fs=await api('/api/collector/feeds');$('feeds').innerHTML=fs.map(f=>'<div class="feed"><div><b>'+esc(f.name)+'</b><div class="muted">'+esc(f.region)+' · 上次运行 '+esc(time(f.last_run))+' · 新增 '+(f.last_count||0)+(f.last_error?'<br><span style="color:var(--red)">'+esc(f.last_error)+'</span>':'')+'</div></div><div class="rowactions"><button class="ghost" onclick="toggleFeed('+f.id+','+(!f.enabled)+')">'+(f.enabled?'停用':'启用')+'</button><button class="danger" onclick="delFeed('+f.id+')">删除</button></div></div>').join('')||'暂无收集来源'}catch(e){$('feeds').textContent=e.message}}
+async function loadCollector(){try{let fs=await api('/api/collector/feeds');$('feeds').innerHTML=fs.map(f=>'<div class="feed"><div><b>'+esc(f.name)+'</b><div class="muted">'+(f.source_type==='discovery'?'发现源':'固定源')+' · '+esc(f.region)+' · 上次运行 '+esc(time(f.last_run))+' · 新增 '+(f.last_count||0)+(f.last_error?'<br><span style="color:var(--red)">'+esc(f.last_error)+'</span>':'')+'</div></div><div class="rowactions"><button class="ghost" onclick="toggleFeed('+f.id+','+(!f.enabled)+')">'+(f.enabled?'停用':'启用')+'</button><button class="danger" onclick="delFeed('+f.id+')">删除</button></div></div>').join('')||'暂无收集来源'}catch(e){$('feeds').textContent=e.message}}
 async function loadCollectorSettings(){try{$('intervalDays').value=(await api('/api/collector/settings')).interval_days}catch(e){}}
 async function saveCollectorSettings(){try{let days=Number($('intervalDays').value);if(!Number.isInteger(days)||days<1||days>365)throw Error('请输入 1 至 365 的整数天');await api('/api/collector/settings','POST',{interval_days:days});toast('自动扫描间隔已保存');await loadCollectorStatus()}catch(e){toast(e.message,true)}}
 function fmt(v){return v?new Date(v).toLocaleString():'暂无'}

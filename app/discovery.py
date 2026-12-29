@@ -1,4 +1,4 @@
-import asyncio, html, json, re
+import asyncio, html, json, os, re
 from urllib.parse import quote, parse_qs, urlparse
 import httpx
 from .collector import _db, _now, validate_feed_url
@@ -34,6 +34,10 @@ async def discover_public_sources():
     discovered = {}
     errors = []
     timeout = httpx.Timeout(15.0, connect=8.0)
+    github_headers = dict(UA)
+    github_token = os.getenv("GITHUB_TOKEN", "").strip()
+    if github_token:
+        github_headers["Authorization"] = "Bearer " + github_token
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, headers=UA) as client:
         # Search engine discovery: only keep public result pages or direct playlist URLs.
         for query, region in QUERIES:
@@ -58,7 +62,7 @@ async def discover_public_sources():
         # GitHub repository search, then inspect repository trees for actual playlist files.
         try:
             resp = await client.get("https://api.github.com/search/repositories",
-                                    params={"q": "iptv m3u playlist", "sort": "updated", "per_page": 15})
+                                    params={"q": "iptv m3u playlist", "sort": "updated", "per_page": 15}, headers=github_headers)
             resp.raise_for_status()
             repos = resp.json().get("items", [])
         except Exception as exc:
@@ -72,7 +76,7 @@ async def discover_public_sources():
                 continue
             try:
                 tree_url = "https://api.github.com/repos/" + full + "/git/trees/" + quote(branch, safe="") + "?recursive=1"
-                tr = await client.get(tree_url)
+                tr = await client.get(tree_url, headers=github_headers)
                 tr.raise_for_status()
                 tree = tr.json().get("tree", [])
                 count = 0
@@ -102,8 +106,8 @@ async def discover_public_sources():
             try:
                 validate_feed_url(url)
                 cur = c.execute("""INSERT OR IGNORE INTO collection_feeds
-                    (name,url,region,enabled,last_run,last_count,last_error,created_at)
-                    VALUES(?,?,?,1,'',0,'',?)""", (name, url, region, _now()))
+                    (name,url,region,enabled,last_run,last_count,last_error,created_at,source_type)
+                    VALUES(?,?,?,1,'',0,'',?,'discovery')""", (name, url, region, _now()))
                 inserted += cur.rowcount
             except Exception:
                 continue
