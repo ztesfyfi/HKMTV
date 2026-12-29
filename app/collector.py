@@ -221,9 +221,18 @@ async def collect_feed(feed_id):
                       (_now(), message, feed_id))
         return {"feed_id": feed_id, "added": 0, "error": message}
 
-async def verify_and_import_candidates():
+async def verify_and_import_candidates(feed_ids=None):
     with _db() as c:
-        pending = c.execute("SELECT * FROM collected_candidates WHERE status IN ('待检测','待审核') ORDER BY id").fetchall()
+        if feed_ids is None:
+            pending = c.execute("SELECT * FROM collected_candidates WHERE status IN ('待检测','待审核') ORDER BY id").fetchall()
+        elif not feed_ids:
+            pending = []
+        else:
+            marks = ",".join("?" for _ in feed_ids)
+            pending = c.execute(
+                "SELECT * FROM collected_candidates WHERE status IN ('待检测','待审核') AND feed_id IN (" + marks + ") ORDER BY id",
+                tuple(feed_ids),
+            ).fetchall()
     checked = available = failed = added = 0
     for item in pending:
         checked += 1
@@ -269,5 +278,5 @@ async def collect_all(progress_callback=None, mode="all"):
     for feed_id in ids:
         results.append(await collect_feed(feed_id))
     if progress_callback: progress_callback("检测可用性并自动导入")
-    verification = await verify_and_import_candidates()
+    verification = await verify_and_import_candidates(feed_ids=ids if mode == "fixed" else None)
     return {"feeds": len(results), "discovery": discovery, **verification, "results": results}
