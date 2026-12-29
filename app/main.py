@@ -678,24 +678,37 @@ async def bulk_sources(p:dict,authorization:str|None=Header(default=None),x_admi
     admin(authorization,x_admin_token)
     ids=p.get("source_ids")
     action=p.get("action")
-    if not isinstance(ids,list) or not ids or len(ids)>500 or any(not isinstance(x,int) or x<1 for x in ids):
+    if not isinstance(ids,list) or not ids or len(ids)>500 or any(type(x) is not int or x<1 for x in ids):
         raise HTTPException(400,"source_ids 必须是 1–500 个正整数")
     ids=list(dict.fromkeys(ids))
-    marks=",".join("?" for _ in ids)
     if action in ("enable","disable"):
         enabled=int(action=="enable")
         with db() as c:
-            cur=c.execute("UPDATE sources SET enabled=?,auto_disabled=CASE WHEN ?=1 THEN 0 ELSE auto_disabled END,failure_count=CASE WHEN ?=1 THEN 0 ELSE failure_count END,status=CASE WHEN ?=1 THEN '未检测' ELSE status END,last_error=CASE WHEN ?=1 THEN '' ELSE last_error END WHERE id IN ("+marks+")",
-                          [enabled,enabled,enabled,enabled,enabled]+ids)
-        return {"action":action,"updated":cur.rowcount}
+            existing={r[0] for r in c.execute("SELECT id FROM sources WHERE id IN ("+",".join("?" for _ in ids)+")",ids).fetchall()}
+            if existing:
+                marks=",".join("?" for _ in existing)
+                c.execute("UPDATE sources SET enabled=?,auto_disabled=CASE WHEN ?=1 THEN 0 ELSE auto_disabled END,failure_count=CASE WHEN ?=1 THEN 0 ELSE failure_count END,status=CASE WHEN ?=1 THEN '未检测' ELSE status END,last_error=CASE WHEN ?=1 THEN '' ELSE last_error END WHERE id IN ("+marks+")",
+                          [enabled,enabled,enabled,enabled,enabled]+sorted(existing))
+        label="已启用" if enabled else "已停用"
+        results=[{"id":sid,"status":label if sid in existing else "频道不存在"} for sid in ids]
+        return {"action":action,"updated":len(existing),"succeeded":len(existing),"failed":len(ids)-len(existing),"results":results}
     if action=="delete":
-        with db() as c: cur=c.execute("DELETE FROM sources WHERE id IN ("+marks+")",ids)
-        return {"action":action,"deleted":cur.rowcount}
+        with db() as c:
+            existing={r[0] for r in c.execute("SELECT id FROM sources WHERE id IN ("+",".join("?" for _ in ids)+")",ids).fetchall()}
+            if existing:
+                marks=",".join("?" for _ in existing)
+                c.execute("DELETE FROM sources WHERE id IN ("+marks+")",sorted(existing))
+        results=[{"id":sid,"status":"已删除" if sid in existing else "频道不存在"} for sid in ids]
+        return {"action":action,"deleted":len(existing),"succeeded":len(existing),"failed":len(ids)-len(existing),"results":results}
     if action=="check":
         results=await check_sources(ids,concurrency=5)
-        return {"action":action,"total":len(results),"available":sum(1 for x in results if x["status"]=="分片可访问"),
-                "failed":sum(1 for x in results if x["status"] in ("检测失败","复检失败")),
-                "auto_disabled":sum(1 for x in results if x["status"]=="连续失败停用"),"results":results}
+        for item in results:
+            item.setdefault("error","")
+        succeeded=sum(1 for x in results if x["status"]=="分片可访问")
+        failed=sum(1 for x in results if x["status"]!="分片可访问")
+        return {"action":action,"total":len(results),"available":succeeded,"failed":failed,
+                "auto_disabled":sum(1 for x in results if x["status"]=="连续失败停用"),
+                "succeeded":succeeded,"results":results}
     raise HTTPException(400,"不支持的批量操作")
 
 HTML=r"""<!doctype html>
@@ -724,7 +737,7 @@ HTML=r"""<!doctype html>
 <div class="panel"><h2>探测策略</h2><div class="grid"><div class="field"><label>分片超时（秒，2–60）</label><input id="probeTimeout" type="number" min="2" max="60" value="8"></div><div class="field"><label>重试次数（0–5）</label><input id="probeRetries" type="number" min="0" max="5" value="2"></div><div class="field"><label>重试间隔（毫秒）</label><input id="probeDelay" type="number" min="0" max="5000" value="500"></div><div class="field"><label>连续失败停用阈值（1–20）</label><input id="failureThreshold" type="number" min="1" max="20" value="3"></div></div><div class="actions"><button onclick="saveProbeSettings()">保存探测策略</button></div></div>
 <div class="panel"><h2>批量请求头</h2><div class="grid"><input id="bulkUA" placeholder="自定义 User-Agent（留空不修改）"><input id="bulkReferer" placeholder="自定义 Referer（留空不修改）"></div><div class="actions"><button onclick="applyBulkHeaders()">应用到所选频道（未选择时全部）</button></div><p class="muted">在频道管理中先勾选频道，可选择仅对选中频道批量设置；也可在此应用到全部。</p></div>
 <div class="panel"><h2>自动扫描计划</h2><div class="grid"><div class="field"><label>自动扫描间隔（天，1–365）</label><input id="intervalDays" type="number" min="1" max="365" value="1"></div></div><div class="actions"><button class="secondary" onclick="saveCollectorSettings()">保存扫描间隔</button></div></div></section>
-<dialog id="editDialog" style="background:#172334;color:#edf3fb;border:1px solid #40516a;border-radius:14px;width:min(620px,calc(100vw - 24px));padding:20px"><h3>编辑频道</h3><input id="editId" type="hidden"><div class="grid"><input id="editName" placeholder="频道名称"><select id="editRegion"><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select><input id="editUrl" placeholder="HLS/M3U8 地址"><input id="editLogo" placeholder="台标 URL"><input id="editUA" placeholder="User-Agent"><input id="editReferer" placeholder="Referer"><input id="editHosts" placeholder="额外允许域名，逗号分隔"><label class="inline"><input id="editEnabled" type="checkbox" style="width:auto"> 启用频道</label></div><div class="actions"><button type="button" onclick="saveEdit()">保存修改</button><button type="button" class="secondary" onclick="document.getElementById('editDialog').close()">取消</button></div></dialog><div id="toast" class="toast"></div></div>
+<dialog id="bulkResultDialog" style="background:#172334;color:#edf3fb;border:1px solid #40516a;border-radius:14px;width:min(620px,calc(100vw - 24px));padding:20px"><h3>批量操作结果</h3><p id="bulkResultSummary" class="muted"></p><div id="bulkResultItems" style="max-height:50vh;overflow:auto"></div><div class="actions"><button type="button" onclick="document.getElementById('bulkResultDialog').close()">关闭</button></div></dialog><dialog id="editDialog" style="background:#172334;color:#edf3fb;border:1px solid #40516a;border-radius:14px;width:min(620px,calc(100vw - 24px));padding:20px"><h3>编辑频道</h3><input id="editId" type="hidden"><div class="grid"><input id="editName" placeholder="频道名称"><select id="editRegion"><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select><input id="editUrl" placeholder="HLS/M3U8 地址"><input id="editLogo" placeholder="台标 URL"><input id="editUA" placeholder="User-Agent"><input id="editReferer" placeholder="Referer"><input id="editHosts" placeholder="额外允许域名，逗号分隔"><label class="inline"><input id="editEnabled" type="checkbox" style="width:auto"> 启用频道</label></div><div class="actions"><button type="button" onclick="saveEdit()">保存修改</button><button type="button" class="secondary" onclick="document.getElementById('editDialog').close()">取消</button></div></dialog><div id="toast" class="toast"></div></div>
 <script>
 const $=id=>document.getElementById(id);let allSources=[],filtered=[],selected=new Set(),page=1,collectorRunning=false,toastTimer;
 function token(){return localStorage.getItem('hkmtv_token')||''}
@@ -750,7 +763,8 @@ function changePage(n){let pages=Math.max(1,Math.ceil(filtered.length/Number($('
 function selectOne(id,on){on?selected.add(id):selected.delete(id);renderChannels()}
 function toggleAll(on){let size=Number($('pageSize').value),items=filtered.slice((page-1)*size,page*size);items.forEach(s=>on?selected.add(s.id):selected.delete(s.id));renderChannels()}
 function selectedIds(){return [...selected]}
-async function runBulk(){let action=$('bulkAction').value,ids=selectedIds();if(!action)return toast('请先选择批量操作',true);if(!ids.length)return toast('请先勾选频道',true);if(action==='headers'){switchTab('settings');$('bulkUA').focus();return toast('请求头可应用到所选 '+ids.length+' 个频道')}if(action==='delete'&&!confirm('确定删除选中的 '+ids.length+' 个频道？此操作不可撤销。'))return;try{let d=await api('/api/sources/bulk','POST',{action,source_ids:ids});selected.clear();toast(action==='check'?'批量检测完成':action==='delete'?'已删除 '+d.deleted+' 个频道':'已更新 '+d.updated+' 个频道');await loadSources()}catch(e){toast(e.message,true)}}
+function showBulkResults(action,d){let items=d.results||[],ok=items.filter(x=>action==='check'?x.status==='分片可访问':!x.error&&x.status!=='频道不存在'),bad=items.filter(x=>!ok.includes(x));$('bulkResultSummary').textContent='成功 '+ok.length+' 项 · 失败 '+bad.length+' 项'+(action==='check'?' · 自动停用 '+(d.auto_disabled||0)+' 项':'');$('bulkResultItems').innerHTML=items.map(x=>'<div class="feed"><b>频道 #'+esc(x.id)+'</b><span style="color:'+(x.status==='分片可访问'||x.status==='已启用'||x.status==='已停用'||x.status==='已删除'?'var(--green)':'var(--red)')+'">'+esc(x.status||'失败')+(x.error?'：'+esc(x.error):'')+'</span></div>').join('')||'没有返回逐项结果';$('bulkResultDialog').showModal()}
+async function runBulk(){let action=$('bulkAction').value,ids=selectedIds();if(!action)return toast('请先选择批量操作',true);if(!ids.length)return toast('请先勾选频道',true);if(action==='headers'){switchTab('settings');$('bulkUA').focus();return toast('请求头可应用到所选 '+ids.length+' 个频道')}if(action==='delete'&&!confirm('确定删除选中的 '+ids.length+' 个频道？此操作不可撤销。'))return;try{let d=await api('/api/sources/bulk','POST',{action,source_ids:ids});selected.clear();showBulkResults(action,d);await loadSources()}catch(e){toast(e.message,true)}}
 async function toggleSource(id,enabled){try{await api('/api/sources/'+id+'/enabled','POST',{enabled});toast(enabled?'频道已启用':'频道已停用');await loadSources()}catch(e){toast(e.message,true)}}
 function openEdit(id){let s=allSources.find(x=>x.id===id);if(!s)return;$('editId').value=id;$('editName').value=s.name;$('editRegion').value=s.region;$('editUrl').value=s.url;$('editLogo').value=s.logo||'';$('editUA').value=s.user_agent||'';$('editReferer').value=s.referer||'';$('editHosts').value=(s.allowed_hosts||[]).join(',');$('editEnabled').checked=!!s.enabled;$('editDialog').showModal()}
 async function saveEdit(){let id=Number($('editId').value);try{await api('/api/sources/'+id,'PUT',{name:$('editName').value,region:$('editRegion').value,url:$('editUrl').value,logo:$('editLogo').value,user_agent:$('editUA').value,referer:$('editReferer').value,allowed_hosts:$('editHosts').value,enabled:$('editEnabled').checked});$('editDialog').close();toast('频道信息已更新');await loadSources()}catch(e){toast(e.message,true)}}
