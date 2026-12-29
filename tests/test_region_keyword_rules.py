@@ -79,7 +79,7 @@ https://example.com/live.m3u8
     def test_manual_channel_region_edit_remains_available(self):
         # Keyword rules only affect newly parsed collection data; existing
         # channel region can still be edited independently in the channel UI/API.
-        self.assertIn("region", main.SourceUpdate.model_fields)
+        self.assertIn("region", main.SourceIn.model_fields)
 
 
 if __name__ == "__main__":
