@@ -30,6 +30,13 @@ def init_db():
         cols={r[1] for r in c.execute("PRAGMA table_info(sources)").fetchall()}
         if "failure_count" not in cols: c.execute("ALTER TABLE sources ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0")
         if "auto_disabled" not in cols: c.execute("ALTER TABLE sources ADD COLUMN auto_disabled INTEGER NOT NULL DEFAULT 0")
+        c.execute("""CREATE TABLE IF NOT EXISTS probe_history(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER NOT NULL,
+            checked_at REAL NOT NULL, success INTEGER NOT NULL,
+            status TEXT NOT NULL, latency_ms INTEGER NOT NULL DEFAULT 0,
+            error TEXT NOT NULL DEFAULT '')""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_probe_history_source_time ON probe_history(source_id,checked_at)")
+        c.execute("DELETE FROM probe_history WHERE checked_at < ?",(time.time()-90*86400,))
 
 def public_ip_check(host):
     try:
@@ -219,6 +226,8 @@ async def check_one(sid):
             c.execute("""UPDATE sources SET status='分片可访问',status_code=?,latency_ms=?,resolution=?,
                 last_check=?,last_error='',failure_count=0,enabled=CASE WHEN auto_disabled=1 THEN 1 ELSE enabled END,auto_disabled=0,allowed_hosts=? WHERE id=?""",
                 (status,ms,res,now(),json.dumps(sorted(hosts),ensure_ascii=False),sid))
+            c.execute("INSERT INTO probe_history(source_id,checked_at,success,status,latency_ms,error) VALUES(?,?,1,'分片可访问',?,'')",
+                      (sid,time.time(),ms))
         return {"id":sid,"status":"分片可访问","latency_ms":ms,"resolution":res,"segment_status":segment_status}
     except Exception as e:
         ms=int((time.monotonic()-start)*1000); msg=str(e)[:500]
@@ -233,6 +242,8 @@ async def check_one(sid):
                 failure_count=?,enabled=CASE WHEN ? THEN 0 ELSE enabled END,
                 auto_disabled=CASE WHEN ? THEN 1 ELSE auto_disabled END WHERE id=?""",
                 (stored_status,ms,now(),msg,failures,int(auto_off),int(auto_off),sid))
+            c.execute("INSERT INTO probe_history(source_id,checked_at,success,status,latency_ms,error) VALUES(?,?,0,?,?,?)",
+                      (sid,time.time(),stored_status,ms,msg))
         return {"id":sid,"status":label,"failure_count":failures,"error":msg}
 
 async def check_sources(ids, concurrency=5, progress_callback=None, cancel_event=None):
@@ -553,7 +564,15 @@ def reject_candidate(candidate_id:int,authorization:str|None=Header(default=None
 @app.get("/api/sources")
 def list_sources(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
-    with db() as c: rows=c.execute("SELECT * FROM sources ORDER BY region,name").fetchall()
+    with db() as c:
+        rows=c.execute("""SELECT s.*,COALESCE(h.checks_7d,0) AS checks_7d,
+            COALESCE(h.successes_7d,0) AS successes_7d,
+            CASE WHEN COALESCE(h.checks_7d,0)>0
+                 THEN ROUND(100.0*h.successes_7d/h.checks_7d,1) ELSE NULL END AS success_rate_7d
+            FROM sources s LEFT JOIN (
+                SELECT source_id,COUNT(*) AS checks_7d,SUM(success) AS successes_7d
+                FROM probe_history WHERE checked_at>=? GROUP BY source_id
+            ) h ON h.source_id=s.id ORDER BY s.region,s.name""",(time.time()-7*86400,)).fetchall()
     return [row_dict(r) for r in rows]
 @app.post("/api/sources")
 def add_source(p:SourceIn,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
@@ -589,7 +608,9 @@ def update_source(sid:int,p:SourceIn,authorization:str|None=Header(default=None)
 @app.delete("/api/sources/{sid}")
 def delete_source(sid:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
-    with db() as c: cur=c.execute("DELETE FROM sources WHERE id=?",(sid,))
+    with db() as c:
+        cur=c.execute("DELETE FROM sources WHERE id=?",(sid,))
+        c.execute("DELETE FROM probe_history WHERE source_id=?",(sid,))
     if not cur.rowcount: raise HTTPException(404,"频道不存在")
     return {"deleted":sid}
 @app.post("/api/sources/{sid}/check")
@@ -736,6 +757,7 @@ async def bulk_sources(p:dict,authorization:str|None=Header(default=None),x_admi
             if existing:
                 marks=",".join("?" for _ in existing)
                 c.execute("DELETE FROM sources WHERE id IN ("+marks+")",sorted(existing))
+                c.execute("DELETE FROM probe_history WHERE source_id IN ("+marks+")",sorted(existing))
         results=[{"id":sid,"status":"已删除" if sid in existing else "频道不存在"} for sid in ids]
         return {"action":action,"deleted":len(existing),"succeeded":len(existing),"failed":len(ids)-len(existing),"results":results}
     if action=="check":
@@ -766,7 +788,7 @@ HTML=r"""<!doctype html>
 <section class="view" id="channels"><div class="panel"><h2>频道管理</h2><div class="muted">支持搜索、地区/状态筛选、排序、分页和批量操作。状态详情可点击查看最后错误。</div><details style="margin-top:12px"><summary style="cursor:pointer;color:#9ec4ff">＋ 手动添加频道</summary><div class="grid" style="margin-top:12px"><input id="newName" placeholder="频道名称"><select id="newRegion"><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select><input id="newUrl" placeholder="HLS/M3U8 地址 https://..."><input id="newLogo" placeholder="台标 URL（可选）"><input id="newUA" placeholder="User-Agent（可选）"><input id="newReferer" placeholder="Referer（可选）"><input id="newHosts" placeholder="额外允许域名，逗号分隔"></div><div class="actions"><button onclick="addSource()">添加频道</button></div></details></div>
 <div class="toolbar"><div class="filters"><input id="search" placeholder="搜索频道名称…" oninput="applyFilters()"><select id="regionFilter" onchange="applyFilters()"><option value="">全部地区</option><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select><select id="statusFilter" onchange="applyFilters()"><option value="">全部状态</option><option value="good">分片可访问</option><option value="bad">检测失败</option><option value="warn">复检失败</option><option value="off">已停用（含自动停用）</option><option value="unknown">待检测</option></select><select id="enabledFilter" onchange="applyFilters()"><option value="">全部启用状态</option><option value="1">已启用</option><option value="0">已停用</option></select></div>
 <div class="bulkbar"><label class="inline"><input id="selectAll" type="checkbox" style="width:auto" onchange="toggleAll(this.checked)"> 全选当前页</label><select id="sortBy" onchange="applyFilters()"><option value="name">按名称排序</option><option value="latency">按延迟排序</option><option value="checked">按最后检测时间</option><option value="failures">按失败次数</option></select><select id="pageSize" onchange="page=1;renderChannels()"><option value="20">每页 20 条</option><option value="50">每页 50 条</option><option value="100">每页 100 条</option></select><select id="bulkAction"><option value="">批量操作…</option><option value="check">批量检测</option><option value="enable">批量启用</option><option value="disable">批量停用</option><option value="headers">批量设置 UA / Referer</option><option value="delete">批量删除</option></select><button class="secondary" onclick="runBulk()">执行</button></div></div>
-<div id="channelCards" class="cards"></div><div class="tablewrap"><table><thead><tr><th><input type="checkbox" style="width:auto" onchange="toggleAll(this.checked)"></th><th>频道</th><th>地区</th><th>状态</th><th>延迟</th><th>分辨率</th><th>失败次数</th><th>最后检测</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div><div class="pager"><span id="pageInfo">—</span><div class="actions" style="margin:0"><button class="ghost" onclick="changePage(-1)">上一页</button><button class="ghost" onclick="changePage(1)">下一页</button></div></div></section>
+<div id="channelCards" class="cards"></div><div class="tablewrap"><table><thead><tr><th><input type="checkbox" style="width:auto" onchange="toggleAll(this.checked)"></th><th>频道</th><th>地区</th><th>状态</th><th>延迟</th><th>分辨率</th><th>失败次数</th><th>近 7 日成功率</th><th>最后检测</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div><div class="pager"><span id="pageInfo">—</span><div class="actions" style="margin:0"><button class="ghost" onclick="changePage(-1)">上一页</button><button class="ghost" onclick="changePage(1)">下一页</button></div></div></section>
 <section class="view" id="collector"><div class="panel"><h2>自动收集</h2><div id="collectorStatus" class="muted">正在读取运行状态…</div><div class="progress"><i id="progressBar"></i></div><div class="steps" id="stageSteps"><span class="step">发现</span><span class="step">扫描来源</span><span class="step">清单检测</span><span class="step">分片检测</span><span class="step">完成</span></div><div class="actions"><button id="collectBtn" onclick="collectNow()">立即收集</button><button class="secondary" onclick="loadCollectorStatus()">刷新状态</button></div></div>
 <div class="panel"><h3>最近结果</h3><div class="stats" style="grid-template-columns:repeat(5,minmax(0,1fr))"><div class="stat"><div class="n" id="foundN">—</div><div class="k">新增来源</div></div><div class="stat"><div class="n" id="addedN">—</div><div class="k">新增频道</div></div><div class="stat good"><div class="n" id="passedN">—</div><div class="k">通过检测</div></div><div class="stat fail"><div class="n" id="collectFailedN">—</div><div class="k">检测失败</div></div><div class="stat off"><div class="n" id="autoDisabledN">—</div><div class="k">自动停用</div></div></div><details id="collectFailures" style="margin-top:12px"><summary style="cursor:pointer;color:#9ec4ff">查看来源错误详情</summary><div id="collectFailureList" class="muted" style="margin-top:10px">暂无错误</div></details></div>
 <div class="panel"><h3>来源管理</h3><div class="grid"><input id="feedname" placeholder="来源名称"><input id="feedurl" placeholder="公开 M3U 列表 URL"><select id="feedregion"><option>全部</option><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select></div><div class="actions"><button onclick="addFeed()">添加来源</button><select id="collectMode" style="width:auto"><option value="all">固定源 + 自动发现</option><option value="fixed">仅固定 / 已配置来源</option></select></div><div id="feeds" class="muted" style="margin-top:12px">来源加载中…</div></div>
@@ -797,7 +819,7 @@ function renderSummary(){let a=allSources;$('totalN').textContent=a.length;$('av
 function applyFilters(){let q=$('search').value.trim().toLowerCase(),reg=$('regionFilter').value,st=$('statusFilter').value,en=$('enabledFilter').value;filtered=allSources.filter(s=>(!q||s.name.toLowerCase().includes(q))&&(!reg||s.region===reg)&&(!st||statusType(s)===st)&&(!en||String(Number(s.enabled))===en));let sort=$('sortBy').value;filtered.sort((a,b)=>sort==='latency'?(a.latency_ms??1e12)-(b.latency_ms??1e12):sort==='checked'?String(b.last_check||'').localeCompare(String(a.last_check||'')):sort==='failures'?(b.failure_count||0)-(a.failure_count||0):a.name.localeCompare(b.name,'zh-CN'));page=1;renderChannels()}
 function time(v){if(!v)return'—';let d=new Date(v);return isNaN(d)?v:d.toLocaleString()}
 function channelActions(s){return '<div class="rowactions"><button class="secondary" onclick="checkOne('+s.id+')">检测</button><button class="ghost" onclick="openEdit('+s.id+')">编辑</button><button class="ghost" onclick="toggleSource('+s.id+','+(!s.enabled)+')">'+(s.enabled?'停用':'启用')+'</button><button class="danger" onclick="del('+s.id+')">删除</button></div>'}
-function renderChannels(){let size=Number($('pageSize').value),pages=Math.max(1,Math.ceil(filtered.length/size));page=Math.min(page,pages);let items=filtered.slice((page-1)*size,page*size);$('pageInfo').textContent='共 '+filtered.length+' 条 · 第 '+page+' / '+pages+' 页';$('rows').innerHTML=items.map(s=>'<tr><td><input type="checkbox" style="width:auto" '+(selected.has(s.id)?'checked':'')+' onchange="selectOne('+s.id+',this.checked)"></td><td>'+esc(s.name)+'</td><td>'+esc(s.region)+'</td><td>'+statusHtml(s)+'</td><td>'+(s.latency_ms??'—')+' ms</td><td>'+esc(s.resolution||'—')+'</td><td>'+(s.failure_count||0)+'</td><td>'+esc(time(s.last_check))+'</td><td>'+channelActions(s)+'</td></tr>').join('');$('channelCards').innerHTML=items.map(s=>'<article class="channel-card"><div class="channel-head"><b>'+esc(s.name)+'</b>'+statusHtml(s)+'</div><div class="channel-meta">'+esc(s.region)+' · '+(s.latency_ms??'—')+' ms · '+esc(s.resolution||'未知分辨率')+'<br>连续失败 '+(s.failure_count||0)+' 次 · '+esc(time(s.last_check))+'<br>'+(s.enabled?'已启用':'已停用')+'</div>'+channelActions(s)+'<label class="inline" style="margin-top:10px"><input type="checkbox" style="width:auto" '+(selected.has(s.id)?'checked':'')+' onchange="selectOne('+s.id+',this.checked)"> 选择</label></article>').join('')||'<div class="empty">还没有频道，点击“立即收集”或手动添加。</div>';let ids=items.map(x=>x.id);$('selectAll').checked=ids.length>0&&ids.every(x=>selected.has(x))}
+function renderChannels(){let size=Number($('pageSize').value),pages=Math.max(1,Math.ceil(filtered.length/size));page=Math.min(page,pages);let items=filtered.slice((page-1)*size,page*size);$('pageInfo').textContent='共 '+filtered.length+' 条 · 第 '+page+' / '+pages+' 页';$('rows').innerHTML=items.map(s=>'<tr><td><input type="checkbox" style="width:auto" '+(selected.has(s.id)?'checked':'')+' onchange="selectOne('+s.id+',this.checked)"></td><td>'+esc(s.name)+'</td><td>'+esc(s.region)+'</td><td>'+statusHtml(s)+'</td><td>'+(s.latency_ms??'—')+' ms</td><td>'+esc(s.resolution||'—')+'</td><td>'+(s.failure_count||0)+'</td><td>'+(s.success_rate_7d==null?'暂无':s.success_rate_7d+'% ('+s.checks_7d+'次)')+'</td><td>'+esc(time(s.last_check))+'</td><td>'+channelActions(s)+'</td></tr>').join('');$('channelCards').innerHTML=items.map(s=>'<article class="channel-card"><div class="channel-head"><b>'+esc(s.name)+'</b>'+statusHtml(s)+'</div><div class="channel-meta">'+esc(s.region)+' · '+(s.latency_ms??'—')+' ms · '+esc(s.resolution||'未知分辨率')+'<br>连续失败 '+(s.failure_count||0)+' 次 · 近 7 日成功率 '+(s.success_rate_7d==null?'暂无':s.success_rate_7d+'% ('+s.checks_7d+'次)')+'<br>'+esc(time(s.last_check))+'<br>'+(s.enabled?'已启用':'已停用')+'</div>'+channelActions(s)+'<label class="inline" style="margin-top:10px"><input type="checkbox" style="width:auto" '+(selected.has(s.id)?'checked':'')+' onchange="selectOne('+s.id+',this.checked)"> 选择</label></article>').join('')||'<div class="empty">还没有频道，点击“立即收集”或手动添加。</div>';let ids=items.map(x=>x.id);$('selectAll').checked=ids.length>0&&ids.every(x=>selected.has(x))}
 function changePage(n){let pages=Math.max(1,Math.ceil(filtered.length/Number($('pageSize').value)));page=Math.max(1,Math.min(pages,page+n));renderChannels()}
 function selectOne(id,on){on?selected.add(id):selected.delete(id);renderChannels()}
 function toggleAll(on){let size=Number($('pageSize').value),items=filtered.slice((page-1)*size,page*size);items.forEach(s=>on?selected.add(s.id):selected.delete(s.id));renderChannels()}
