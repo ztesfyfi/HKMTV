@@ -41,6 +41,15 @@ def _db():
 def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
+def _load_region_rules():
+    try:
+        with _db() as c:
+            return [(r["keyword"].casefold(), r["region"]) for r in c.execute(
+                "SELECT keyword,region FROM region_keyword_rules ORDER BY priority,id"
+            ).fetchall()]
+    except sqlite3.Error:
+        return []
+
 def _public_host(host):
     try:
         ip = ipaddress.ip_address(host)
@@ -65,8 +74,11 @@ def validate_feed_url(url):
     _public_host(p.hostname)
     return url
 
-def _region(info, name):
-    text = (info + " " + name).lower()
+def _region(info, name, rules=None):
+    text = (info + " " + name).casefold()
+    for keyword, region in (rules if rules is not None else _load_region_rules()):
+        if keyword and keyword in text:
+            return region
     if re.search(r"香港|hong\s*kong|\bhk\b|tvg-country=\"?hk", text):
         return "香港"
     if re.search(r"澳门|澳門|macau|macao|\bmo\b|tvg-country=\"?mo", text):
@@ -81,6 +93,7 @@ def _region(info, name):
 
 def parse_m3u(text, only_region=None):
     entries, info, name = [], "", ""
+    region_rules = _load_region_rules()
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -89,7 +102,7 @@ def parse_m3u(text, only_region=None):
             info = line
             name = line.split(",", 1)[1].strip() if "," in line else ""
         elif not line.startswith("#") and line.startswith(("http://", "https://")):
-            region = _region(info, name) or (only_region if only_region and only_region != "全部" else None)
+            region = _region(info, name, region_rules) or (only_region if only_region and only_region != "全部" else None)
             if region and (not only_region or only_region == "全部" or region == only_region):
                 p = urlparse(line)
                 if p.scheme in ("http", "https") and p.hostname and re.search(r"\.m3u8?(?:$|[?#])", p.path + ("?" + p.query if p.query else ""), re.I):
@@ -130,6 +143,9 @@ def init_collector_db():
             c.execute("ALTER TABLE collection_feeds ADD COLUMN source_type TEXT NOT NULL DEFAULT 'fixed'")
         # Older releases stored discovered feeds without a type marker.
         c.execute("UPDATE collection_feeds SET source_type='discovery' WHERE name LIKE '网页发现：%' OR name LIKE 'GitHub发现：%'")
+        c.execute("""CREATE TABLE IF NOT EXISTS region_keyword_rules(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, keyword TEXT NOT NULL UNIQUE,
+            region TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0)""")
         c.execute("""CREATE TABLE IF NOT EXISTS collected_candidates(
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, region TEXT NOT NULL,
             url TEXT NOT NULL UNIQUE, logo TEXT DEFAULT '', feed_id INTEGER,
