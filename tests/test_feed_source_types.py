@@ -42,7 +42,7 @@ class FeedSourceTypeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["feeds"], 1)
         collect.assert_awaited_once_with(1)
-        verify.assert_awaited_once()
+        verify.assert_awaited_once_with(feed_ids=[1])
 
     async def test_migration_marks_legacy_discovery_rows(self):
         # Recreate the old schema without source_type and confirm migration.
