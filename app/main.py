@@ -1,4 +1,4 @@
-import asyncio, base64, hashlib, hmac, ipaddress, json, os, re, socket, sqlite3, time
+import asyncio, base64, hashlib, hmac, ipaddress, json, os, re, secrets, socket, sqlite3, time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
@@ -12,6 +12,8 @@ DB_PATH=os.getenv("DATABASE_PATH","/data/hkmtv.db")
 ADMIN_TOKEN=os.getenv("ADMIN_TOKEN","change-this-token")
 TIMEOUT=float(os.getenv("REQUEST_TIMEOUT_SECONDS","12"))
 MAX_BYTES=2*1024*1024
+PROXY_URL_TTL_SECONDS=24*60*60
+_PROXY_SIGNING_KEY_CACHE={}
 REGIONS={"中国大陆","香港","澳门","台湾"}
 
 def db():
@@ -280,10 +282,29 @@ async def check_sources(ids, concurrency=5, progress_callback=None, cancel_event
     return await asyncio.gather(*(run(sid) for sid in ids))
 
 def enc(url): return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+def proxy_signing_key():
+    configured=os.getenv("PROXY_SIGNING_KEY","").strip()
+    if configured:
+        return configured
+    cached=_PROXY_SIGNING_KEY_CACHE.get(DB_PATH)
+    if cached:
+        return cached
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        row=c.execute("SELECT value FROM app_settings WHERE key='proxy_signing_key'").fetchone()
+        if not row:
+            generated=secrets.token_urlsafe(48)
+            c.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES('proxy_signing_key',?)",(generated,))
+            row=c.execute("SELECT value FROM app_settings WHERE key='proxy_signing_key'").fetchone()
+    _PROXY_SIGNING_KEY_CACHE[DB_PATH]=row["value"]
+    return row["value"]
+
 def proxy_url(sid,url,playlist=False):
-    sig=hmac.new(ADMIN_TOKEN.encode(),(str(sid)+"|"+url).encode(),hashlib.sha256).hexdigest()
-    is_pl=playlist or urlparse(url).path.lower().endswith((".m3u8",".m3u"))
-    return "/proxy/"+str(sid)+"?u="+enc(url)+"&sig="+sig+("&pl=1" if is_pl else "")
+    exp=int(time.time())+PROXY_URL_TTL_SECONDS
+    payload=str(sid)+"|"+url+"|"+str(exp)
+    sig=hmac.new(proxy_signing_key().encode(),payload.encode(),hashlib.sha256).hexdigest()
+    is_pl=playlist or urlparse(url).path.lower().endswith((".m3u8",".m3"))
+    return "/proxy/"+str(sid)+"?u="+enc(url)+"&sig="+sig+"&exp="+str(exp)+("&pl=1" if is_pl else "")
 def allow_public_url(url,hosts):
     host=(urlparse(url).hostname or "").lower().rstrip(".")
     if host and host not in hosts:
@@ -716,12 +737,16 @@ async def stream_response(target,hosts,headers,range_header=None):
         raise
 
 @app.get("/proxy/{sid}")
-async def proxy(sid:int,u:str,sig:str,pl:int=0,request:Request=None):
+async def proxy(sid:int,u:str,sig:str,exp:int,pl:int=0,request:Request=None):
     s=get_source(sid)
     if not s["enabled"]: raise HTTPException(403,"频道已停用")
     try:
+        current_time=int(time.time())
+        if exp<current_time or exp>current_time+PROXY_URL_TTL_SECONDS+60:
+            raise ValueError("代理链接已过期或有效期无效")
         target=base64.urlsafe_b64decode(u+"="*(-len(u)%4)).decode()
-        expected=hmac.new(ADMIN_TOKEN.encode(),(str(sid)+"|"+target).encode(),hashlib.sha256).hexdigest()
+        payload=str(sid)+"|"+target+"|"+str(exp)
+        expected=hmac.new(proxy_signing_key().encode(),payload.encode(),hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig,expected): raise ValueError("代理签名无效")
         hosts=set(s["allowed_hosts"]); validate_url(target,hosts)
         is_playlist=bool(pl) or urlparse(target).path.lower().endswith((".m3u8",".m3u"))
