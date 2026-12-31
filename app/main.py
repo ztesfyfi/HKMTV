@@ -792,6 +792,59 @@ def import_m3u_text(p:dict,authorization:str|None=Header(default=None),x_admin_t
                 errors.append({"name":item.get("name",""),"reason":str(exc)[:240]})
     return {"parsed":len(entries),"added":added,"duplicates":duplicates,"invalid":invalid,"errors":errors}
 
+@app.post("/api/sources/import-json")
+def import_sources_json(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
+    admin(authorization,x_admin_token,request)
+    try:
+        if len(json.dumps(p,ensure_ascii=False).encode("utf-8"))>2*1024*1024:
+            raise HTTPException(413,"JSON 备份不能超过 2 MB")
+    except (TypeError,ValueError):
+        raise HTTPException(400,"JSON 备份包含不支持的数据")
+    entries=p.get("sources")
+    if not isinstance(entries,list) or not entries:
+        raise HTTPException(400,"JSON 中缺少 sources 频道数组")
+    if len(entries)>5000:
+        raise HTTPException(413,"单次最多导入 5000 个频道")
+    added=duplicates=invalid=0
+    errors=[]
+    for item in entries:
+        try:
+            if not isinstance(item,dict):
+                raise ValueError("频道记录必须是对象")
+            name=item.get("name")
+            region=item.get("region")
+            url=item.get("url")
+            if not isinstance(name,str) or not name.strip() or len(name)>80:
+                raise ValueError("频道名称无效")
+            if region not in REGIONS:
+                raise ValueError("地区无效")
+            if not isinstance(url,str) or not 8<=len(url)<=2048:
+                raise ValueError("频道 URL 无效")
+            logo=item.get("logo") or ""
+            user_agent=item.get("user_agent") or ""
+            referer=item.get("referer") or ""
+            for field,value,limit in (("logo",logo,2048),("user_agent",user_agent,512),("referer",referer,2048)):
+                if not isinstance(value,str) or len(value)>limit or "\r" in value or "\n" in value:
+                    raise ValueError(field+" 长度超限或包含非法换行")
+            enabled=item.get("enabled",True)
+            if not isinstance(enabled,bool):
+                raise ValueError("enabled 必须是布尔值")
+            hosts=host_set(url,"")
+            validate_url(url,set(hosts))
+            with db() as c:
+                cur=c.execute("""INSERT OR IGNORE INTO sources
+                    (name,region,url,logo,user_agent,referer,allowed_hosts,enabled,status,created_at)
+                    VALUES(?,?,?,?,?,?,?,?, '未检测',?)""",
+                    (name.strip(),region,url,logo,user_agent,referer,
+                     json.dumps(hosts,ensure_ascii=False),int(enabled),now()))
+            if cur.rowcount: added+=1
+            else: duplicates+=1
+        except Exception as exc:
+            invalid+=1
+            if len(errors)<20:
+                errors.append({"name":item.get("name","") if isinstance(item,dict) else "","reason":str(exc)[:240]})
+    return {"parsed":len(entries),"added":added,"duplicates":duplicates,"invalid":invalid,"errors":errors}
+
 @app.get("/api/sources")
 def list_sources(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
