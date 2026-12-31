@@ -16,6 +16,7 @@ ADMIN_TOKEN=os.getenv("ADMIN_TOKEN","change-this-token")
 APP_VERSION=os.getenv("APP_VERSION","dev")
 BUILD_SHA=os.getenv("BUILD_SHA",APP_VERSION)
 TIMEOUT=float(os.getenv("REQUEST_TIMEOUT_SECONDS","12"))
+DEFAULT_STREAM_USER_AGENT=os.getenv("DEFAULT_STREAM_USER_AGENT","okhttp/3.12.13").strip()
 def bounded_env_int(name,default,minimum,maximum):
     try: value=int(os.getenv(name,str(default)))
     except (TypeError,ValueError): value=default
@@ -152,8 +153,9 @@ def get_source(sid):
     return row_dict(r)
 def headers_for(s):
     h={"Accept":"*/*"}
-    if s["user_agent"]: h["User-Agent"]=s["user_agent"]
-    if s["referer"]: h["Referer"]=s["referer"]
+    user_agent=(s.get("user_agent") or DEFAULT_STREAM_USER_AGENT).strip()
+    if user_agent: h["User-Agent"]=user_agent
+    if s.get("referer"): h["Referer"]=s["referer"]
     return h
 async def _fetch_playlist_child(url, hosts, headers):
     host=(urlparse(url).hostname or "").lower().rstrip(".")

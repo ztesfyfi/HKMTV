@@ -102,6 +102,20 @@ class RedirectClient:
 
 class ProxyStreamingTests(unittest.IsolatedAsyncioTestCase):
 
+    def test_stream_headers_use_tvbox_style_default_user_agent(self):
+        with patch("app.main.DEFAULT_STREAM_USER_AGENT", "okhttp/3.12.13"):
+            headers = main.headers_for({"user_agent": "", "referer": ""})
+        self.assertEqual(headers["User-Agent"], "okhttp/3.12.13")
+
+    def test_source_specific_user_agent_overrides_default(self):
+        with patch("app.main.DEFAULT_STREAM_USER_AGENT", "okhttp/3.12.13"):
+            headers = main.headers_for({
+                "user_agent": "CustomPlayer/9.0",
+                "referer": "https://portal.example/",
+            })
+        self.assertEqual(headers["User-Agent"], "CustomPlayer/9.0")
+        self.assertEqual(headers["Referer"], "https://portal.example/")
+
     async def test_playlist_fetch_allows_public_cdn_redirect(self):
         hosts = {"origin.example"}
         with patch("app.main.httpx.AsyncClient", RedirectClient), patch(
