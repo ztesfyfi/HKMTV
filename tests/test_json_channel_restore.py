@@ -46,7 +46,7 @@ class JSONChannelRestoreTests(unittest.TestCase):
             "logo": "https://logo.example/tv.png",
             "user_agent": "okhttp/3.12.13",
             "referer": "",
-            "enabled": True,
+            "enabled": 1,
             "allowed_hosts": ["attacker.example"],
             "status": "分片可访问",
         }
@@ -57,10 +57,11 @@ class JSONChannelRestoreTests(unittest.TestCase):
         result = self.call_import([self.item()])
         self.assertEqual(result["added"], 1)
         with main.db() as conn:
-            row = conn.execute("SELECT name,region,url,allowed_hosts,status FROM sources").fetchone()
+            row = conn.execute("SELECT name,region,url,allowed_hosts,status,enabled FROM sources").fetchone()
         self.assertEqual(row["name"], "测试频道")
         self.assertEqual(row["region"], "香港")
         self.assertEqual(row["status"], "未检测")
+        self.assertEqual(row["enabled"], 1)
         self.assertEqual(row["allowed_hosts"], '["stream.example"]')
         self.assertNotIn("attacker.example", row["allowed_hosts"])
 
@@ -76,10 +77,11 @@ class JSONChannelRestoreTests(unittest.TestCase):
             self.item(),
             self.item(name="", url="https://bad.example/live"),
             self.item(region="未知地区"),
+            self.item(name="非法启用值", enabled="false"),
         ])
         self.assertEqual(result["added"], 1)
-        self.assertEqual(result["invalid"], 2)
-        self.assertEqual(len(result["errors"]), 2)
+        self.assertEqual(result["invalid"], 3)
+        self.assertEqual(len(result["errors"]), 3)
 
     def test_rejects_missing_sources_array(self):
         with self.assertRaises(Exception):
