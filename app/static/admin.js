@@ -4,7 +4,7 @@ function token(){return localStorage.getItem('hkmtv_token')||''}
 function toast(msg,error=false){let t=$('toast');t.textContent=msg;t.className='toast show'+(error?' error':'');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.className='toast',2600)}
 async function api(path,method='GET',body){let r=await fetch(path,{method,headers:{'Content-Type':'application/json','X-Admin-Token':token()},body:body===undefined?undefined:JSON.stringify(body)});let d=await r.json().catch(()=>({detail:r.statusText}));if(!r.ok)throw Error(d.detail||r.statusText);return d}
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function switchTab(name){document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===name));document.querySelectorAll('.view').forEach(x=>x.classList.toggle('active',x.id===name));if(name==='channels')loadSources();if(name==='collector'){loadCollector();loadCollectorStatus()}}
+function switchTab(name){document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===name));document.querySelectorAll('.view').forEach(x=>x.classList.toggle('active',x.id===name));if(name==='channels')loadSources();if(name==='collector'){loadCollector();loadCollectorStatus()}if(name==='settings')loadAdminAudit()}
 document.querySelectorAll('.tab').forEach(x=>x.addEventListener('click',()=>switchTab(x.dataset.tab)));
 function saveToken(){localStorage.setItem('hkmtv_token',$('token').value.trim());$('token').value='';refreshAuth();loadAll();toast('令牌已保存')}
 function logout(){localStorage.removeItem('hkmtv_token');refreshAuth();$('loginState').textContent='已退出';toast('已退出登录')}
@@ -86,4 +86,18 @@ async function exportChannelsJSON(){
     document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);
     toast('已导出 '+data.count+' 个频道');
   }catch(e){toast(e.message,true)}
+}
+
+
+async function loadAdminAudit(){
+  const target=$('adminAuditList');
+  if(!target)return;
+  target.textContent='正在读取审计记录…';
+  try{
+    const rows=await api('/api/admin/audit?limit=100');
+    if(!rows.length){target.textContent='暂无管理操作记录';return}
+    target.innerHTML='<div class="tablewrap"><table><thead><tr><th>时间</th><th>客户端 IP</th><th>操作</th><th>路径</th><th>结果</th></tr></thead><tbody>'+
+      rows.map(x=>'<tr><td>'+esc(time(x.created_at))+'</td><td>'+esc(x.client_ip)+'</td><td>'+esc(x.method)+'</td><td>'+esc(x.path)+'</td><td><span class="status '+(x.outcome==='accepted'?'good':'bad')+'">'+(x.outcome==='accepted'?'已认证':'认证失败')+'</span></td></tr>').join('')+
+      '</tbody></table></div>';
+  }catch(e){target.textContent=e.message;toast(e.message,true)}
 }
