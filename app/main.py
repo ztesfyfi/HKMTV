@@ -570,7 +570,7 @@ def approve_candidate(candidate_id:int,authorization:str|None=Header(default=Non
         except Exception as e: raise HTTPException(400,str(e))
         cur=c.execute("INSERT OR IGNORE INTO sources(name,region,url,logo,allowed_hosts,enabled,status,created_at) VALUES(?,?,?,?,?,1,'未检测',?)",(item["name"],item["region"],item["url"],item["logo"],json.dumps(hosts),now()))
         c.execute("UPDATE collected_candidates SET status='已导入' WHERE id=?",(candidate_id,))
-        sid=cur.lastrowid
+        sid=cur.lastrowid if cur.rowcount else c.execute("SELECT id FROM sources WHERE url=?",(item["url"],)).fetchone()["id"]
     return get_source(sid)
 
 @app.post("/api/collector/candidates/{candidate_id}/reject")
