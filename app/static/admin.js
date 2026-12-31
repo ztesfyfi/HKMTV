@@ -52,4 +52,6 @@ async function loadCollectorStatus(){try{let d=await api('/api/collector/status'
 async function collectNow(){let b=$('collectBtn');b.disabled=true;b.textContent='运行中…';$('collectTop').disabled=true;try{await api('/api/collector/run','POST',{mode:$('collectMode').value});toast('收集任务已启动');}catch(e){toast(e.message,true)}finally{await loadCollectorStatus();await loadCollector();await loadSources()}}
 async function loadVersion(){try{let d=await fetch('/api/version').then(r=>r.json());$('appVersion').textContent='版本 '+(d.build_short||d.version)}catch(e){$('appVersion').textContent='版本未知'}}
 async function loadAll(){await loadVersion();await loadSources();await loadProbeSettings();await loadCollectorSettings();await loadCollector();await loadCollectorStatus();try{let d=await api('/api/check-all/status');if(d.running){$('checkProgressPanel').classList.remove('hide');$('checkTop').disabled=true;$('checkTop').textContent='检测中…';pollCheckAll()}}catch(e){}}
-refreshAuth();$('directUrl').textContent=urlFor('direct');$('proxyUrl').textContent=urlFor('proxy');loadAll();setInterval(loadCollectorStatus,4000);
+function updateSubscriptionUrls(){$('directUrl').textContent=urlFor('direct');$('proxyUrl').textContent=urlFor('proxy')}
+$('playlistDuplicates').addEventListener('change',updateSubscriptionUrls);$('playlistGrace').addEventListener('change',updateSubscriptionUrls);
+refreshAuth();updateSubscriptionUrls();loadAll();setInterval(loadCollectorStatus,4000);
