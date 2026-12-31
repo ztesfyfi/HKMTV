@@ -51,6 +51,7 @@ class ProxySigningTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(main, "DB_PATH", path), patch.dict(os.environ, {"PROXY_SIGNING_KEY": ""}):
                 with patch.object(main, "ADMIN_TOKEN", "admin-token-one"):
                     first = main.proxy_signing_key()
+                main._PROXY_SIGNING_KEY_CACHE.pop(path, None)
                 with patch.object(main, "ADMIN_TOKEN", "admin-token-two"):
                     second = main.proxy_signing_key()
                 self.assertEqual(first, second)
