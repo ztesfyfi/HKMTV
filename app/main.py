@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from .collector import init_collector_db, validate_feed_url, collect_all
 
+STATIC_DIR=Path(__file__).parent / "static"
 DB_PATH=os.getenv("DATABASE_PATH","/data/hkmtv.db")
 ADMIN_TOKEN=os.getenv("ADMIN_TOKEN","change-this-token")
 APP_VERSION=os.getenv("APP_VERSION","dev")
@@ -891,5 +892,4 @@ async def bulk_sources(p:dict,authorization:str|None=Header(default=None),x_admi
                 "succeeded":succeeded,"results":results}
     raise HTTPException(400,"不支持的批量操作")
 
-STATIC_DIR=Path(__file__).parent / "static"
 HTML=(STATIC_DIR / "index.html").read_text(encoding="utf-8")
