@@ -147,6 +147,7 @@ def probe_config():
         "retries": max(0,min(5,probe_setting("probe_retries",2))),
         "retry_delay_ms": max(0,min(5000,probe_setting("probe_retry_delay_ms",500))),
         "failure_threshold": max(1,min(20,probe_setting("failure_threshold",3))),
+        "segment_samples": max(1,min(5,probe_setting("probe_segment_samples",1))),
     }
 
 async def _probe_media_segment(url, hosts, headers):
@@ -187,30 +188,31 @@ async def _probe_media_segment(url, hosts, headers):
     raise ValueError("媒体分片探测失败")
 
 async def _probe_hls_segment(source, playlist_text, playlist_url, hosts, headers):
-    # Follow one variant level, then request the first media segment. This is a
-    # lightweight real-stream probe, not a guarantee of continuous playback.
-    def first_media_uri(text):
-        for line in text.splitlines():
-            line=line.strip()
-            if line and not line.startswith("#"):
-                return urljoin(playlist_url,line)
-        return ""
-    target=first_media_uri(playlist_text)
-    if not target:
+    # Follow one variant level, then sample a bounded number of media segments.
+    # This remains a short availability check, not a continuous-playback guarantee.
+    def media_uris(text, base_url):
+        return [urljoin(base_url,line.strip()) for line in text.splitlines()
+                if line.strip() and not line.strip().startswith("#")]
+
+    targets=media_uris(playlist_text,playlist_url)
+    if not targets:
         raise ValueError("播放清单没有媒体分片地址")
-    if urlparse(target).path.lower().endswith(".m3u8"):
-        child_text,child_url=await _fetch_playlist_child(target,hosts,headers)
+    if urlparse(targets[0]).path.lower().endswith(".m3u8"):
+        child_text,child_url=await _fetch_playlist_child(targets[0],hosts,headers)
         if not child_text.lstrip().startswith("#EXTM3U"):
             raise ValueError("HLS 子清单格式无效")
-        playlist_text,playlist_url=child_text,child_url
-        target=first_media_uri(playlist_text)
-        if not target:
+        targets=media_uris(child_text,child_url)
+        if not targets:
             raise ValueError("HLS 子清单没有媒体分片")
-    host=(urlparse(target).hostname or "").lower().rstrip(".")
-    if host and host not in hosts:
-        public_ip_check(host)
-        hosts.add(host)
-    return await _probe_media_segment(target,hosts,headers)
+
+    sample_count=min(len(targets),probe_config()["segment_samples"])
+    for target in targets[:sample_count]:
+        host=(urlparse(target).hostname or "").lower().rstrip(".")
+        if host and host not in hosts:
+            public_ip_check(host)
+            hosts.add(host)
+        await _probe_media_segment(target,hosts,headers)
+    return "分片可访问（已抽查"+str(sample_count)+"个）"
 
 async def check_one(sid):
     s=get_source(sid); start=time.monotonic()
@@ -440,14 +442,14 @@ def get_settings(authorization:str|None=Header(default=None),x_admin_token:str|N
 @app.post("/api/settings")
 def update_settings(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
-    bounds={"timeout_seconds":(2,60),"retries":(0,5),"retry_delay_ms":(0,5000),"failure_threshold":(1,20)}
-    current=probe_config()
+    bounds={"timeout_seconds":(2,60),"retries":(0,5),"retry_delay_ms":(0,5000),"failure_threshold":(1,20),"segment_samples":(1,5)}
     for key,(low,high) in bounds.items():
         if key in p:
             try: value=int(p[key])
             except Exception: raise HTTPException(400,key+" 必须是整数")
             if value<low or value>high: raise HTTPException(400,key+" 超出允许范围")
-            set_probe_setting({"timeout_seconds":"probe_timeout_seconds","retries":"probe_retries","retry_delay_ms":"probe_retry_delay_ms"}.get(key,key),value)
+            setting_key={"timeout_seconds":"probe_timeout_seconds","retries":"probe_retries","retry_delay_ms":"probe_retry_delay_ms","segment_samples":"probe_segment_samples"}.get(key,key)
+            set_probe_setting(setting_key,value)
     return probe_config()
 
 @app.post("/api/sources/bulk-headers")
@@ -794,7 +796,7 @@ HTML=r"""<!doctype html>
 <div class="panel"><h3>来源管理</h3><div class="grid"><input id="feedname" placeholder="来源名称"><input id="feedurl" placeholder="公开 M3U 列表 URL"><select id="feedregion"><option>全部</option><option>中国大陆</option><option>香港</option><option>澳门</option><option>台湾</option></select></div><div class="actions"><button onclick="addFeed()">添加来源</button><select id="collectMode" style="width:auto"><option value="all">固定源 + 自动发现</option><option value="fixed">仅固定 / 已配置来源</option></select></div><div id="feeds" class="muted" style="margin-top:12px">来源加载中…</div></div>
 <div class="panel"><h3>订阅地址</h3><div class="linkbox"><b>直连</b><code>/playlist.m3u?mode=direct</code><button onclick="copyLink('direct')">复制</button></div><div class="linkbox"><b>代理</b><code>/playlist.m3u?mode=proxy</code><button class="secondary" onclick="copyLink('proxy')">复制</button></div></div></section>
 <section class="view" id="settings"><div class="panel"><h2>管理令牌</h2><div id="loginState" class="muted">未登录</div><div class="grid" id="tokenEntry"><input id="token" type="password" placeholder="输入 Docker 环境变量 ADMIN_TOKEN"></div><div class="actions"><button onclick="saveToken()">登录 / 保存令牌</button><button class="secondary" onclick="logout()">退出登录</button></div><p class="muted">令牌保存在当前浏览器本地；退出后会清除本地令牌。</p></div>
-<div class="panel"><h2>探测策略</h2><div class="grid"><div class="field"><label>分片超时（秒，2–60）</label><input id="probeTimeout" type="number" min="2" max="60" value="8"></div><div class="field"><label>重试次数（0–5）</label><input id="probeRetries" type="number" min="0" max="5" value="2"></div><div class="field"><label>重试间隔（毫秒）</label><input id="probeDelay" type="number" min="0" max="5000" value="500"></div><div class="field"><label>连续失败停用阈值（1–20）</label><input id="failureThreshold" type="number" min="1" max="20" value="3"></div></div><div class="actions"><button onclick="saveProbeSettings()">保存探测策略</button></div></div>
+<div class="panel"><h2>探测策略</h2><div class="grid"><div class="field"><label>分片超时（秒，2–60）</label><input id="probeTimeout" type="number" min="2" max="60" value="8"></div><div class="field"><label>重试次数（0–5）</label><input id="probeRetries" type="number" min="0" max="5" value="2"></div><div class="field"><label>重试间隔（毫秒）</label><input id="probeDelay" type="number" min="0" max="5000" value="500"></div><div class="field"><label>深度探测分片数（1–5，1 为轻量）</label><input id="probeSegments" type="number" min="1" max="5" value="1"></div><div class="field"><label>连续失败停用阈值（1–20）</label><input id="failureThreshold" type="number" min="1" max="20" value="3"></div></div><div class="actions"><button onclick="saveProbeSettings()">保存探测策略</button></div></div>
 <div class="panel"><h2>地区关键词强制映射</h2><p class="muted">每行一条规则，格式：关键词=地区。按从上到下优先匹配；命中后覆盖自动地区识别。示例：凤凰卫视=香港</p><textarea id="regionRules" rows="6" placeholder="凤凰卫视=香港&#10;CCTV=中国大陆" style="width:100%;min-height:130px"></textarea><div class="actions"><button onclick="saveRegionRules()">保存地区映射</button></div></div>
 <div class="panel"><h2>批量请求头</h2><div class="grid"><input id="bulkUA" placeholder="自定义 User-Agent（留空不修改）"><input id="bulkReferer" placeholder="自定义 Referer（留空不修改）"></div><div class="actions"><button onclick="applyBulkHeaders()">应用到所选频道（未选择时全部）</button></div><p class="muted">在频道管理中先勾选频道，可选择仅对选中频道批量设置；也可在此应用到全部。</p></div>
 <div class="panel"><h2>自动扫描计划</h2><div class="grid"><div class="field"><label>自动扫描间隔（天，1–365）</label><input id="intervalDays" type="number" min="1" max="365" value="1"></div></div><div class="actions"><button class="secondary" onclick="saveCollectorSettings()">保存扫描间隔</button></div></div></section>
@@ -837,10 +839,10 @@ async function cancelCheckAll(){try{await api('/api/check-all/cancel','POST');$(
 async function del(id){if(!confirm('确定删除这个频道？'))return;try{await api('/api/sources/'+id,'DELETE');selected.delete(id);toast('频道已删除');await loadSources()}catch(e){toast(e.message,true)}}
 function showError(id){let s=allSources.find(x=>x.id===id);if(s)toast(s.last_error?'最近错误：'+s.last_error:'暂无错误记录')}
 async function applyBulkHeaders(){let p={},ids=selectedIds();if($('bulkUA').value.trim())p.user_agent=$('bulkUA').value;if($('bulkReferer').value.trim())p.referer=$('bulkReferer').value;if(!Object.keys(p).length)return toast('请至少填写一个请求头',true);if(ids.length)p.source_ids=ids;try{let d=await api('/api/sources/bulk-headers','POST',p);toast('已更新 '+d.updated+' 个频道请求头');$('bulkUA').value='';$('bulkReferer').value=''}catch(e){toast(e.message,true)}}
-async function loadProbeSettings(){try{let d=await api('/api/settings');$('probeTimeout').value=d.timeout_seconds;$('probeRetries').value=d.retries;$('probeDelay').value=d.retry_delay_ms;$('failureThreshold').value=d.failure_threshold;await loadRegionRules()}catch(e){toast(e.message,true)}}
+async function loadProbeSettings(){try{let d=await api('/api/settings');$('probeTimeout').value=d.timeout_seconds;$('probeRetries').value=d.retries;$('probeDelay').value=d.retry_delay_ms;$('probeSegments').value=d.segment_samples;$('failureThreshold').value=d.failure_threshold;await loadRegionRules()}catch(e){toast(e.message,true)}}
 async function loadRegionRules(){try{let rules=await api('/api/region-rules');$('regionRules').value=rules.map(x=>x.keyword+'='+x.region).join('\n')}catch(e){toast(e.message,true)}}
 async function saveRegionRules(){try{let rules=$('regionRules').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean).map(line=>{let i=line.lastIndexOf('=');if(i<=0)throw Error('规则格式错误：'+line);return {keyword:line.slice(0,i).trim(),region:line.slice(i+1).trim()}});let d=await api('/api/region-rules','POST',{rules});toast('已保存 '+d.count+' 条地区映射规则')}catch(e){toast(e.message,true)}}
-async function saveProbeSettings(){try{let p={timeout_seconds:Number($('probeTimeout').value),retries:Number($('probeRetries').value),retry_delay_ms:Number($('probeDelay').value),failure_threshold:Number($('failureThreshold').value)};await api('/api/settings','POST',p);toast('探测策略已保存')}catch(e){toast(e.message,true)}}
+async function saveProbeSettings(){try{let p={timeout_seconds:Number($('probeTimeout').value),retries:Number($('probeRetries').value),retry_delay_ms:Number($('probeDelay').value),segment_samples:Number($('probeSegments').value),failure_threshold:Number($('failureThreshold').value)};await api('/api/settings','POST',p);toast('探测策略已保存')}catch(e){toast(e.message,true)}}
 async function addFeed(){try{await api('/api/collector/feeds','POST',{name:$('feedname').value,url:$('feedurl').value,region:$('feedregion').value});$('feedname').value='';$('feedurl').value='';toast('收集来源已添加');await loadCollector()}catch(e){toast(e.message,true)}}
 async function toggleFeed(id,enabled){try{await api('/api/collector/feeds/'+id+'/enabled','POST',{enabled});toast(enabled?'来源已启用':'来源已停用');await loadCollector()}catch(e){toast(e.message,true)}}
 async function delFeed(id){if(!confirm('删除这个收集来源？'))return;try{await api('/api/collector/feeds/'+id,'DELETE');toast('来源已删除');await loadCollector()}catch(e){toast(e.message,true)}}
