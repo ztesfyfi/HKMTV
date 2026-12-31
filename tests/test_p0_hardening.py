@@ -104,6 +104,28 @@ class P0HardeningTests(unittest.IsolatedAsyncioTestCase):
                 await main.execute_collection()
         self.assertEqual(raised.exception.status_code, 409)
 
+    async def test_full_check_retains_only_latest_result_details(self):
+        with main.db() as conn:
+            for index in range(105):
+                conn.execute(
+                    "INSERT INTO sources(name,region,url,allowed_hosts,created_at) VALUES(?,?,?,?,?)",
+                    (f"channel-{index}", "香港", f"https://stream.example/live/{index}",
+                     '["stream.example"]', main.now()),
+                )
+
+        async def fake_check_sources(ids, concurrency, progress_callback, cancel_event):
+            for completed, source_id in enumerate(ids, start=1):
+                progress_callback({"id": source_id, "status": "分片可访问"}, completed, len(ids))
+            return []
+
+        with patch.object(main, "check_sources", new=AsyncMock(side_effect=fake_check_sources)):
+            await main.run_check_all()
+
+        self.assertEqual(main.check_state["completed"], 105)
+        self.assertEqual(main.check_state["available"], 105)
+        self.assertEqual(len(main.check_state["results"]), main.MAX_CHECK_RESULT_DETAILS)
+        self.assertTrue(main.check_state["results_truncated"])
+
     async def test_check_all_waits_for_shared_probe_lock(self):
         probe = AsyncMock(return_value=[])
         with patch.object(main, "check_sources", new=probe):
