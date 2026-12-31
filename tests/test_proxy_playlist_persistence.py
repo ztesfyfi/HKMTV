@@ -30,20 +30,22 @@ class ProxyPlaylistPersistenceTests(unittest.IsolatedAsyncioTestCase):
             "referer": "",
         }
         target = "https://origin.example/master.m3u8"
+        key = "test-proxy-signing-key"
+        exp = int(main.time.time()) + main.PROXY_URL_TTL_SECONDS
         signature = main.hmac.new(
-            main.ADMIN_TOKEN.encode(),
-            ("10|" + target).encode(),
-            main.hashlib.sha256,
+            key.encode(), f"10|{target}|{exp}".encode(), main.hashlib.sha256,
         ).hexdigest()
         request = httpx.Request("GET", target)
         response = httpx.Response(416, headers={"content-range": "bytes */50"}, request=request)
         error = httpx.HTTPStatusError("range not satisfiable", request=request, response=response)
 
         with patch("app.main.get_source", return_value=source), patch(
-            "app.main.validate_url", return_value=target
-        ), patch("app.main.upstream_bytes", side_effect=error):
+            "app.main.proxy_signing_key", return_value=key
+        ), patch("app.main.validate_url", return_value=target), patch(
+            "app.main.upstream_bytes", side_effect=error
+        ):
             with self.assertRaises(HTTPException) as caught:
-                await main.proxy(10, main.enc(target), signature, pl=1)
+                await main.proxy(10, main.enc(target), signature, exp=exp, pl=1)
 
         self.assertEqual(caught.exception.status_code, 416)
         self.assertEqual(caught.exception.headers.get("Content-Range"), "bytes */50")
@@ -58,10 +60,10 @@ class ProxyPlaylistPersistenceTests(unittest.IsolatedAsyncioTestCase):
             "referer": "",
         }
         target = "https://origin.example/master.m3u8"
+        key = "test-proxy-signing-key"
+        exp = int(main.time.time()) + main.PROXY_URL_TTL_SECONDS
         signature = main.hmac.new(
-            main.ADMIN_TOKEN.encode(),
-            ("9|" + target).encode(),
-            main.hashlib.sha256,
+            key.encode(), f"9|{target}|{exp}".encode(), main.hashlib.sha256,
         ).hexdigest()
 
         def rewrite(text, sid, base, hosts):
@@ -69,14 +71,14 @@ class ProxyPlaylistPersistenceTests(unittest.IsolatedAsyncioTestCase):
             return "#EXTM3U\\n"
 
         with patch("app.main.get_source", return_value=source), patch(
-            "app.main.validate_url", return_value=target
-        ), patch(
+            "app.main.proxy_signing_key", return_value=key
+        ), patch("app.main.validate_url", return_value=target), patch(
             "app.main.upstream_bytes",
             return_value=(b"#EXTM3U", {}, target, 200),
         ), patch("app.main.rewrite_playlist", side_effect=rewrite), patch(
             "app.main.db", side_effect=lambda: FakeDB(writes)
         ):
-            response = await main.proxy(9, main.enc(target), signature, pl=1)
+            response = await main.proxy(9, main.enc(target), signature, exp=exp, pl=1)
 
         self.assertEqual(response.media_type, "application/vnd.apple.mpegurl")
         self.assertEqual(len(writes), 1)
