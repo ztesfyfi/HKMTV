@@ -838,7 +838,13 @@ async def stream_response(target,hosts,headers,range_header=None,on_close=None):
                 try:
                     async for chunk in r.aiter_bytes(): yield chunk
                 finally:
-                    await r.aclose(); await client.aclose(); release_once()
+                    try:
+                        await r.aclose()
+                    finally:
+                        try:
+                            await client.aclose()
+                        finally:
+                            release_once()
             return StreamingResponse(body(),status_code=r.status_code,
                 media_type=r.headers.get("content-type","application/octet-stream"),
                 headers=response_headers)
