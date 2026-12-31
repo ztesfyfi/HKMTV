@@ -769,7 +769,7 @@ def import_m3u_text(p:dict,authorization:str|None=Header(default=None),x_admin_t
         raise HTTPException(400,"默认地区不合法")
     if not content.lstrip().startswith("#EXTM3U"):
         raise HTTPException(400,"内容不是以 #EXTM3U 开头的有效播放清单")
-    entries=parse_m3u(content,only_region=fallback_region)
+    entries=parse_m3u(content,fallback_region=fallback_region)
     if len(entries)>5000:
         raise HTTPException(413,"单次最多导入 5000 个频道")
     added=duplicates=invalid=0
