@@ -4,12 +4,14 @@ from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from .collector import init_collector_db, validate_feed_url, collect_all
 
 DB_PATH=os.getenv("DATABASE_PATH","/data/hkmtv.db")
 ADMIN_TOKEN=os.getenv("ADMIN_TOKEN","change-this-token")
+APP_VERSION=os.getenv("APP_VERSION","dev")
+BUILD_SHA=os.getenv("BUILD_SHA",APP_VERSION)
 TIMEOUT=float(os.getenv("REQUEST_TIMEOUT_SECONDS","12"))
 MAX_BYTES=2*1024*1024
 PROXY_URL_TTL_SECONDS=24*60*60
@@ -457,7 +459,40 @@ async def lifespan(app):
 app=FastAPI(title="HKMTV",version="0.1.0",lifespan=lifespan)
 
 @app.get("/health")
-def health(): return {"ok":True,"service":"HKMTV"}
+def health():
+    database={"ok":False,"writable":False,"error":""}
+    try:
+        with db() as c:
+            c.execute("SELECT 1").fetchone()
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            c.execute("INSERT INTO app_settings(key,value) VALUES('health_probe',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(now(),))
+            c.rollback()
+        database.update(ok=True,writable=True)
+    except Exception as exc:
+        database["error"]=str(exc)[:200]
+    last_result=collector_state.get("last_result") or {}
+    collector={
+        "running":bool(collector_state.get("running")),
+        "stage":collector_state.get("stage",""),
+        "last_error":collector_state.get("last_error",""),
+        "finished_at":collector_state.get("finished_at",""),
+        "next_run":collector_state.get("next_run",""),
+        "last_result":{
+            key:last_result.get(key,0)
+            for key in ("feeds","checked","available","failed","added")
+            if key in last_result
+        },
+    }
+    ok=database["ok"] and database["writable"]
+    return JSONResponse(
+        {"ok":ok,"service":"HKMTV","database":database,"collector":collector},
+        status_code=200 if ok else 503,
+    )
+
+@app.get("/api/version")
+def version():
+    return {"version":APP_VERSION,"build":BUILD_SHA,"build_short":BUILD_SHA[:12]}
 @app.get("/",response_class=HTMLResponse)
 def home(): return HTML
 
@@ -860,7 +895,7 @@ HTML=r"""<!doctype html>
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}button,input,select{font:inherit}button{border:0;border-radius:9px;background:var(--blue);color:white;padding:10px 14px;font-weight:650;cursor:pointer;transition:.15s}button:hover{filter:brightness(1.12)}button:disabled{opacity:.48;cursor:wait}.secondary{background:#34465d}.danger{background:#a43e4b}.ghost{background:#25364c}.shell{max-width:1440px;margin:auto;padding:18px 22px 50px}.topbar{position:sticky;top:0;z-index:20;margin:-18px -22px 18px;padding:13px 22px;background:#101a29ed;backdrop-filter:blur(14px);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:16px;flex-wrap:wrap}.brand{font-size:19px;font-weight:800;white-space:nowrap}.auth{font-size:12px;color:var(--muted);white-space:nowrap}.auth:before{content:"●";color:var(--gray);margin-right:6px}.auth.logged:before{color:var(--green)}.top-actions{display:flex;gap:8px;margin-left:auto;flex-wrap:wrap}.top-actions button{white-space:nowrap}.tabs{display:flex;gap:6px;overflow:auto;margin:0 0 18px;padding:4px 0;position:sticky;top:66px;z-index:15;background:var(--bg)}.tab{background:transparent;color:var(--muted);border:1px solid transparent;white-space:nowrap}.tab.active{background:#1c3454;color:#fff;border-color:#31557f}.view{display:none}.view.active{display:block}.panel{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:17px;margin:0 0 16px;min-width:0}.panel h2,.panel h3{margin:0 0 13px}.muted{color:var(--muted);font-size:13px}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}.stat{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:17px}.stat .n{font-size:29px;font-weight:800;line-height:1.3}.stat .k{font-size:13px;color:var(--muted)}.stat.good .n{color:var(--green)}.stat.fail .n{color:var(--red)}.stat.off .n{color:var(--gray)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}input,select{width:100%;padding:11px;border-radius:9px;border:1px solid #40516a;background:#101a28;color:#fff;min-width:0}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.actions button{width:auto}.linkbox{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#101a28;padding:12px;border-radius:10px;margin-top:10px}.linkbox code{color:#9ec4ff;overflow-wrap:anywhere;flex:1}.toolbar{position:sticky;top:116px;z-index:10;background:#121e2e;padding:12px;border:1px solid var(--line);border-radius:12px;margin-bottom:12px}.filters{display:grid;grid-template-columns:minmax(180px,2fr) repeat(3,minmax(120px,1fr));gap:8px}.bulkbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px}.bulkbar select{max-width:210px}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:11px}table{width:100%;border-collapse:collapse;min-width:850px;font-size:13px}th,td{text-align:left;padding:11px 9px;border-bottom:1px solid #26374c}th{color:var(--muted);font-weight:600;background:#1b2a3d;position:sticky;top:0}tbody tr:nth-child(even){background:#ffffff05}tbody tr:hover{background:#3b60901c}.status{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}.dot{width:8px;height:8px;border-radius:50%;background:var(--yellow);display:inline-block}.status.good .dot{background:var(--green)}.status.bad .dot{background:var(--red)}.status.warn .dot{background:var(--yellow)}.status.off .dot{background:var(--gray)}.rowactions{display:flex;gap:5px}.rowactions button{padding:7px 9px;font-size:12px}.cards{display:none;gap:9px}.channel-card{background:#1b2a3d;border:1px solid var(--line);border-radius:12px;padding:13px}.channel-head{display:flex;justify-content:space-between;gap:10px}.channel-meta{font-size:12px;color:var(--muted);margin:9px 0}.channel-card .rowactions{flex-wrap:wrap}.pager{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;color:var(--muted);font-size:13px}.pager button{padding:7px 12px}.progress{height:8px;background:#0c1522;border-radius:20px;overflow:hidden;margin:10px 0}.progress>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#4387ed,#4bd39b);transition:width .3s}.steps{display:flex;gap:5px;flex-wrap:wrap;margin:12px 0}.step{padding:7px 10px;border-radius:8px;background:#101a28;color:var(--muted);font-size:12px}.step.active{background:#254a75;color:white}.step.done{color:var(--green)}.feed{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}.feed:last-child{border:0}.toast{position:fixed;right:18px;bottom:18px;z-index:50;background:#263a52;border:1px solid #49617f;padding:12px 16px;border-radius:10px;box-shadow:0 8px 30px #0008;max-width:min(420px,calc(100vw - 36px));opacity:0;transform:translateY(12px);pointer-events:none;transition:.2s}.toast.show{opacity:1;transform:none}.toast.error{border-color:#a94b56}.empty{text-align:center;padding:28px;color:var(--muted)}.hide{display:none!important}.inline{display:inline-flex;align-items:center;gap:7px}
 @media(max-width:760px){.shell{padding:10px 12px 35px}.topbar{margin:-10px -12px 12px;padding:10px 12px;gap:9px}.brand{font-size:16px}.auth{display:none}.top-actions{width:100%;margin:0}.top-actions button{flex:1;padding:9px 6px;font-size:12px}.tabs{top:105px}.stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.stat{padding:12px}.stat .n{font-size:24px}.filters{grid-template-columns:1fr 1fr}.filters input{grid-column:1/-1}.toolbar{top:151px}.tablewrap{display:none}.cards{display:grid}.panel{padding:13px}.linkbox{align-items:flex-start}.feed{align-items:flex-start}.feed button{padding:7px 9px}}
 </style></head><body><div class="shell">
-<header class="topbar"><div class="brand">📺 HKMTV</div><div class="auth" id="authState">未登录</div><div class="top-actions"><button id="collectTop" onclick="collectNow()">立即收集</button><button class="secondary" id="checkTop" onclick="checkAll()">检测全部</button><button class="secondary" onclick="copyLink('direct')">复制订阅地址</button></div></header>
+<header class="topbar"><div class="brand">📺 HKMTV</div><div class="auth" id="appVersion">版本读取中…</div><div class="auth" id="authState">未登录</div><div class="top-actions"><button id="collectTop" onclick="collectNow()">立即收集</button><button class="secondary" id="checkTop" onclick="checkAll()">检测全部</button><button class="secondary" onclick="copyLink('direct')">复制订阅地址</button></div></header>
 <div class="panel hide" id="checkProgressPanel" style="margin-top:12px"><div style="display:flex;justify-content:space-between;gap:10px;align-items:center"><b id="checkProgressText">正在检测…</b><button class="danger" id="cancelCheckBtn" onclick="cancelCheckAll()">取消检测</button></div><div class="progress"><i id="checkProgressBar"></i></div><div class="muted" id="checkProgressDetail">等待开始</div></div>
 <nav class="tabs"><button class="tab active" data-tab="overview">概览</button><button class="tab" data-tab="channels">频道管理</button><button class="tab" data-tab="collector">自动收集</button><button class="tab" data-tab="settings">设置</button></nav>
 <section class="view active" id="overview"><div class="stats"><div class="stat"><div class="n" id="totalN">—</div><div class="k">总频道</div></div><div class="stat good"><div class="n" id="availableN">—</div><div class="k">分片可访问</div></div><div class="stat fail"><div class="n" id="failedN">—</div><div class="k">失败 / 待复检</div></div><div class="stat off"><div class="n" id="disabledN">—</div><div class="k">自动停用</div></div></div>
@@ -933,6 +968,7 @@ function fmt(v){return v?new Date(v).toLocaleString():'暂无'}
 function stageIndex(s){let x=String(s||'').toLowerCase();if(x.includes('扫描固定来源')||x.includes('扫描来源'))return 1;if(x.includes('搜索公开网页')||x.includes('发现'))return 0;if(x.includes('检测可用性')||x.includes('候选')||x.includes('清单'))return 2;if(x.includes('第三层')||x.includes('分片')||x.includes('健康'))return 3;if(x.includes('完成'))return 4;return -1}
 async function loadCollectorStatus(){try{let d=await api('/api/collector/status');collectorRunning=!!d.running;$('collectBtn').disabled=collectorRunning;$('collectBtn').textContent=collectorRunning?'运行中…':'立即收集';$('collectTop').disabled=collectorRunning;$('collectTop').textContent=collectorRunning?'收集中…':'立即收集';let ix=stageIndex(d.stage);$('progressBar').style.width=collectorRunning?Math.max(8,(ix+1)*20)+'%':(d.finished_at?'100%':'0%');$('stageSteps').innerHTML=['发现','扫描来源','清单检测','分片检测','完成'].map((x,i)=>'<span class="step '+(i<ix?'done':i===ix?'active':!collectorRunning&&d.finished_at?'done':'')+'">'+x+'</span>').join('');let h='<b>状态：</b> '+(d.running?'<span style="color:var(--green)">运行中</span>':'空闲')+' · <b>当前阶段：</b> '+esc(d.stage||'—')+'<br><b>开始：</b> '+fmt(d.started_at)+' · <b>最近完成：</b> '+fmt(d.finished_at)+'<br><b>下次自动扫描：</b> '+fmt(d.next_run)+' · <b>间隔：</b> '+d.interval_days+' 天';if(d.last_error)h+='<br><span style="color:var(--red)">'+esc(d.last_error)+'</span>';$('collectorStatus').innerHTML=h;$('overviewCollect').textContent=d.last_result?'最近完成 '+fmt(d.finished_at)+'；新增频道 '+(d.last_result.added||0)+'；分片通过 '+((d.last_result.health_check||{}).available||0)+'；失败 '+((d.last_result.health_check||{}).failed||0):'暂无收集记录';let r=d.last_result||{},disc=r.discovery||{},hc=r.health_check||{};$('foundN').textContent=disc.new_sources||0;$('addedN').textContent=r.added||0;$('passedN').textContent=hc.available??r.available??0;$('collectFailedN').textContent=hc.failed||0;$('autoDisabledN').textContent=hc.auto_disabled||0;let errors=(r.results||[]).filter(x=>x.error),channelErrors=hc.errors||[];let discoveryErrors=disc.errors||[];$('collectFailureList').innerHTML=[...errors.map(x=>'<div class="feed"><b>'+esc(x.feed_id?'来源 #'+x.feed_id:'来源')+'</b><span style="color:var(--red)">'+esc(x.error)+'</span></div>'),...channelErrors.map(x=>'<div class="feed"><b>频道 #'+esc(x.id)+'</b><span style="color:var(--red)">'+esc(x.error)+'</span></div>'),...discoveryErrors.map(x=>'<div class="feed"><b>自动发现</b><span style="color:var(--red)">'+esc(x)+'</span></div>')].join('')||'暂无失败记录';$('collectFailures').classList.toggle('hide',!errors.length&&!channelErrors.length&&!discoveryErrors.length)}catch(e){$('collectorStatus').textContent=e.message}}
 async function collectNow(){let b=$('collectBtn');b.disabled=true;b.textContent='运行中…';$('collectTop').disabled=true;try{await api('/api/collector/run','POST',{mode:$('collectMode').value});toast('收集任务已启动');}catch(e){toast(e.message,true)}finally{await loadCollectorStatus();await loadCollector();await loadSources()}}
-async function loadAll(){await loadSources();await loadProbeSettings();await loadCollectorSettings();await loadCollector();await loadCollectorStatus();try{let d=await api('/api/check-all/status');if(d.running){$('checkProgressPanel').classList.remove('hide');$('checkTop').disabled=true;$('checkTop').textContent='检测中…';pollCheckAll()}}catch(e){}}
+async function loadVersion(){try{let d=await fetch('/api/version').then(r=>r.json());$('appVersion').textContent='版本 '+(d.build_short||d.version)}catch(e){$('appVersion').textContent='版本未知'}}
+async function loadAll(){await loadVersion();await loadSources();await loadProbeSettings();await loadCollectorSettings();await loadCollector();await loadCollectorStatus();try{let d=await api('/api/check-all/status');if(d.running){$('checkProgressPanel').classList.remove('hide');$('checkTop').disabled=true;$('checkTop').textContent='检测中…';pollCheckAll()}}catch(e){}}
 refreshAuth();$('directUrl').textContent=urlFor('direct');$('proxyUrl').textContent=urlFor('proxy');loadAll();setInterval(loadCollectorStatus,4000);
 </script></body></html>"""
