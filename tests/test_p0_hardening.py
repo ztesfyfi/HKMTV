@@ -61,7 +61,12 @@ class P0HardeningTests(unittest.IsolatedAsyncioTestCase):
                 )
 
     def test_legacy_duplicate_sources_are_migrated_and_history_preserved(self):
-        with sqlite3.connect(self.db_path) as conn:
+        legacy_path = os.path.join(self.tmp.name, "legacy.db")
+        with patch.object(main, "DB_PATH", legacy_path):
+            self._create_legacy_duplicate_database(legacy_path)
+
+    def _create_legacy_duplicate_database(self, legacy_path):
+        with sqlite3.connect(legacy_path) as conn:
             conn.execute("""CREATE TABLE sources(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,region TEXT NOT NULL,url TEXT NOT NULL,
                 logo TEXT DEFAULT '',user_agent TEXT DEFAULT '',referer TEXT DEFAULT '',allowed_hosts TEXT NOT NULL,
@@ -84,12 +89,13 @@ class P0HardeningTests(unittest.IsolatedAsyncioTestCase):
                 "INSERT INTO probe_history(source_id,checked_at,success,status) VALUES(?,?,1,?)",
                 (duplicate_id, 1.0, "分片可访问"),
             )
-        main.init_db()
-        with main.db() as conn:
-            rows = conn.execute("SELECT id FROM sources").fetchall()
-            history = conn.execute("SELECT source_id FROM probe_history").fetchone()
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(history["source_id"], rows[0]["id"])
+        with patch.object(main, "DB_PATH", legacy_path):
+            main.init_db()
+            with main.db() as conn:
+                rows = conn.execute("SELECT id FROM sources").fetchall()
+                history = conn.execute("SELECT source_id FROM probe_history").fetchone()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(history["source_id"], rows[0]["id"])
 
     async def test_collection_refuses_to_overlap_probe_operation(self):
         with main.probe_operation_lock:
