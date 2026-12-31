@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from .collector import init_collector_db, validate_feed_url, collect_all, parse_m3u
 from .proxy import stream_response as _stream_response
+from .probe import probe_config as _probe_config, probe_media_segment as _probe_media_segment_impl, probe_hls_segment as _probe_hls_segment_impl
 
 STATIC_DIR=Path(__file__).parent / "static"
 DB_PATH=os.getenv("DATABASE_PATH","/data/hkmtv.db")
@@ -233,74 +234,13 @@ def set_probe_setting(key, value):
         c.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(key,str(value)))
 
 def probe_config():
-    return {
-        "timeout_seconds": max(2,min(60,probe_setting("probe_timeout_seconds",8))),
-        "retries": max(0,min(5,probe_setting("probe_retries",2))),
-        "retry_delay_ms": max(0,min(5000,probe_setting("probe_retry_delay_ms",500))),
-        "failure_threshold": max(1,min(20,probe_setting("failure_threshold",3))),
-        "segment_samples": max(1,min(5,probe_setting("probe_segment_samples",1))),
-    }
+    return _probe_config(probe_setting)
 
-async def _probe_media_segment(url, hosts, headers):
-    cfg=probe_config()
-    last_error=None
-    for attempt in range(cfg["retries"]+1):
-        current=url
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(cfg["timeout_seconds"]),follow_redirects=False,trust_env=False) as client:
-                for _ in range(5):
-                    host=(urlparse(current).hostname or "").lower().rstrip(".")
-                    if host: allow_public_host(host,hosts)
-                    validate_url(current,hosts)
-                    async with client.stream("GET",current,headers={**headers,"Range":"bytes=0-2047"}) as r:
-                        if r.status_code in (301,302,303,307,308):
-                            loc=r.headers.get("location")
-                            if not loc: raise ValueError("媒体分片重定向缺少 Location")
-                            current=urljoin(str(r.url),loc)
-                            continue
-                        if r.status_code in (408,429) or r.status_code>=500:
-                            raise httpx.HTTPStatusError("媒体分片暂时不可用："+str(r.status_code),request=r.request,response=r)
-                        r.raise_for_status()
-                        first=b""
-                        async for chunk in r.aiter_bytes(chunk_size=2048):
-                            first=chunk[:2048]
-                            break
-                        if len(first)<32 or first.lstrip().lower().startswith((b"<!doctype html",b"<html")):
-                            raise ValueError("媒体分片响应无效")
-                        return r.status_code
-                raise ValueError("媒体分片重定向次数过多")
-        except (httpx.TimeoutException,httpx.NetworkError,httpx.RemoteProtocolError,httpx.HTTPStatusError) as exc:
-            last_error=exc
-            if attempt>=cfg["retries"]: break
-            if cfg["retry_delay_ms"]: await asyncio.sleep(cfg["retry_delay_ms"]/1000)
-    if last_error: raise last_error
-    raise ValueError("媒体分片探测失败")
+async def _probe_media_segment(url,hosts,headers):
+    return await _probe_media_segment_impl(url,hosts,headers,probe_config,allow_public_host,validate_url)
 
-async def _probe_hls_segment(source, playlist_text, playlist_url, hosts, headers):
-    # Follow one variant level, then sample a bounded number of media segments.
-    # This remains a short availability check, not a continuous-playback guarantee.
-    def media_uris(text, base_url):
-        return [urljoin(base_url,line.strip()) for line in text.splitlines()
-                if line.strip() and not line.strip().startswith("#")]
-
-    targets=media_uris(playlist_text,playlist_url)
-    if not targets:
-        raise ValueError("播放清单没有媒体分片地址")
-    if urlparse(targets[0]).path.lower().endswith(".m3u8"):
-        child_text,child_url=await _fetch_playlist_child(targets[0],hosts,headers)
-        if not child_text.lstrip().startswith("#EXTM3U"):
-            raise ValueError("HLS 子清单格式无效")
-        targets=media_uris(child_text,child_url)
-        if not targets:
-            raise ValueError("HLS 子清单没有媒体分片")
-
-    sample_count=min(len(targets),probe_config()["segment_samples"])
-    for target in targets[:sample_count]:
-        host=(urlparse(target).hostname or "").lower().rstrip(".")
-        if host: allow_public_host(host,hosts)
-        await _probe_media_segment(target,hosts,headers)
-    return "分片可访问（已抽查"+str(sample_count)+"个）"
-
+async def _probe_hls_segment(source,playlist_text,playlist_url,hosts,headers):
+    return await _probe_hls_segment_impl(source,playlist_text,playlist_url,hosts,headers,probe_config,allow_public_host,_fetch_playlist_child,_probe_media_segment)
 async def check_one(sid):
     s=get_source(sid); start=time.monotonic()
     hosts=set(s["allowed_hosts"])
