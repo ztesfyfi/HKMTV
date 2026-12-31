@@ -45,6 +45,7 @@
 - 第一阶段以 HLS/M3U8 为目标，不宣称支持 RTMP、HTTP-FLV 或 DRM；不破解或绕过付费鉴权、Cookie 限制或 DRM。
 
 - `/health` 返回数据库读写探测、收集任务状态、最近错误和最近一次收集摘要；数据库不可用时返回 HTTP 503。
+- 媒体代理默认最多同时承载 20 路活动请求，可通过 `PROXY_CONCURRENCY_LIMIT`（1–100）调整；等待代理空位最多 10 秒。HLS 播放列表默认在服务端缓存 3 秒（`PROXY_PLAYLIST_CACHE_TTL_SECONDS`，0–10 秒），不缓存媒体分片；单份代理播放列表大小上限可通过 `PROXY_PLAYLIST_MAX_BYTES` 配置（64 KB–16 MB，默认 2 MB）。
 
 ## 安全提示
 

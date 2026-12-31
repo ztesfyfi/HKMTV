@@ -1,7 +1,7 @@
 import unittest
 import httpx
 from fastapi import HTTPException
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from app import main
 
@@ -21,6 +21,34 @@ class FakeDB:
 
 
 class ProxyPlaylistPersistenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_proxy_playlist_cache_reuses_upstream_bytes_but_rewrites_each_request(self):
+        main._PROXY_PLAYLIST_CACHE.clear()
+        source = {
+            "id": 11,
+            "enabled": True,
+            "allowed_hosts": ["origin.example"],
+            "user_agent": "",
+            "referer": "",
+        }
+        target = "https://origin.example/master.m3u8"
+        key = "test-proxy-signing-key"
+        exp = int(main.time.time()) + main.PROXY_URL_TTL_SECONDS
+        signature = main.hmac.new(
+            key.encode(), f"11|{target}|{exp}".encode(), main.hashlib.sha256,
+        ).hexdigest()
+        upstream = AsyncMock(return_value=(
+            b"#EXTM3U\\n#EXTINF:6,\\nsegment.ts\\n", {}, target, 200,
+        ))
+        rewrite = Mock(return_value="#EXTM3U\\n/proxy/11?u=refreshed\\n")
+        with patch("app.main.get_source", return_value=source), patch("app.main.proxy_signing_key", return_value=key), patch("app.main.validate_url", return_value=target), patch("app.main.upstream_bytes", new=upstream), patch("app.main.rewrite_playlist", new=rewrite), patch("app.main.db", side_effect=lambda: FakeDB([])):
+            first = await main.proxy(11, main.enc(target), signature, exp=exp, pl=1)
+            second = await main.proxy(11, main.enc(target), signature, exp=exp, pl=1)
+
+        self.assertEqual(first.body, second.body)
+        self.assertEqual(upstream.await_count, 1)
+        self.assertEqual(rewrite.call_count, 2)
+        main._PROXY_PLAYLIST_CACHE.clear()
+
     async def test_playlist_proxy_preserves_upstream_http_status(self):
         source = {
             "id": 10,
