@@ -147,6 +147,10 @@ def init_collector_db():
         feed_cols={r[1] for r in c.execute("PRAGMA table_info(collection_feeds)").fetchall()}
         if "source_type" not in feed_cols:
             c.execute("ALTER TABLE collection_feeds ADD COLUMN source_type TEXT NOT NULL DEFAULT 'fixed'")
+        if "failure_count" not in feed_cols:
+            c.execute("ALTER TABLE collection_feeds ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0")
+        if "auto_disabled" not in feed_cols:
+            c.execute("ALTER TABLE collection_feeds ADD COLUMN auto_disabled INTEGER NOT NULL DEFAULT 0")
         # Older releases stored discovered feeds without a type marker.
         c.execute("UPDATE collection_feeds SET source_type='discovery' WHERE name LIKE '网页发现：%' OR name LIKE 'GitHub发现：%'")
         c.execute("""CREATE TABLE IF NOT EXISTS region_keyword_rules(
@@ -160,12 +164,13 @@ def init_collector_db():
         # Add built-in sources without overwriting or deleting user-added feeds.
         for name, url, region in DEFAULT_FEEDS:
             try:
-                validate_feed_url(url)
+                # Built-in URLs are static configuration; defer DNS/public-host
+                # validation until fetch time so transient DNS outages do not
+                # silently omit a source from the management list.
                 c.execute("""INSERT OR IGNORE INTO collection_feeds
                     (name,url,region,enabled,created_at,source_type) VALUES(?,?,?,1,?,'fixed')""",
                     (name, url, region, _now()))
-            except Exception:
-                # A transient DNS issue must not prevent startup.
+            except sqlite3.Error:
                 continue
 
 async def _fetch_feed(url):
@@ -233,14 +238,17 @@ async def collect_feed(feed_id):
                             added += 1
                 except (ValueError, TypeError):
                     continue
-            c.execute("UPDATE collection_feeds SET last_run=?,last_count=?,last_error='' WHERE id=?",
+            c.execute("UPDATE collection_feeds SET last_run=?,last_count=?,last_error='',failure_count=0,auto_disabled=0 WHERE id=?",
                       (_now(), added, feed_id))
         return {"feed_id": feed_id, "found": len(items), "added": added}
     except Exception as exc:
         message = str(exc)[:500]
         with _db() as c:
-            c.execute("UPDATE collection_feeds SET last_run=?,last_count=0,last_error=? WHERE id=?",
-                      (_now(), message, feed_id))
+            c.execute("""UPDATE collection_feeds SET last_run=?,last_count=0,last_error=?,
+                failure_count=failure_count+1,
+                auto_disabled=CASE WHEN failure_count+1>=5 THEN 1 ELSE auto_disabled END,
+                enabled=CASE WHEN failure_count+1>=5 THEN 0 ELSE enabled END
+                WHERE id=?""",(_now(), message, feed_id))
         return {"feed_id": feed_id, "added": 0, "error": message}
 
 async def verify_and_import_candidates(feed_ids=None):
