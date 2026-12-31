@@ -9,7 +9,7 @@ document.querySelectorAll('.tab').forEach(x=>x.addEventListener('click',()=>swit
 function saveToken(){localStorage.setItem('hkmtv_token',$('token').value.trim());$('token').value='';refreshAuth();loadAll();toast('令牌已保存')}
 function logout(){localStorage.removeItem('hkmtv_token');refreshAuth();$('loginState').textContent='已退出';toast('已退出登录')}
 function refreshAuth(){let ok=!!token();$('authState').className=ok?'auth logged':'auth';$('authState').textContent=ok?'已登录':'未登录';$('loginState').textContent=ok?'已登录 · 令牌已保存在本机':'未登录';$('tokenEntry').classList.toggle('hide',ok)}
-function urlFor(mode){return location.origin+'/playlist.m3u?mode='+mode}
+function urlFor(mode){let duplicates=$('playlistDuplicates')?.value||'all',grace=$('playlistGrace')?.checked?'&grace=1':'';return location.origin+'/playlist.m3u?mode='+mode+'&duplicates='+duplicates+grace}
 async function copyLink(mode){try{await navigator.clipboard.writeText(urlFor(mode));toast((mode==='direct'?'直连':'代理')+'订阅地址已复制')}catch(e){toast('复制失败，请手动复制：'+urlFor(mode),true)}}
 function statusType(s){if(s.auto_disabled||s.status==='连续失败停用'||!s.enabled)return'off';if(s.status==='分片可访问')return'good';if(s.status==='复检失败')return'warn';if(s.status==='检测失败')return'bad';return'unknown'}
 function statusHtml(s){let t=statusType(s),label=t==='good'?'分片可访问':t==='off'?(s.auto_disabled||s.status==='连续失败停用'?'自动停用':'已停用'):t==='bad'?s.status:'待检测';return '<span class="status '+t+'" title="点击查看最后错误" onclick="showError('+s.id+')"><i class="dot"></i>'+esc(label)+'</span>'}
