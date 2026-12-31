@@ -11,7 +11,8 @@ from app import main
 
 class ProxySigningTests(unittest.IsolatedAsyncioTestCase):
     async def test_expired_proxy_url_is_rejected(self):
-        source = {"id": 4, "enabled": True, "allowed_hosts": ["origin.example"]}
+        source = {"id": 4, "enabled": True, "allowed_hosts": ["origin.example"],
+                  "user_agent": "", "referer": ""}
         exp = int(time.time()) - 1
         with patch("app.main.get_source", return_value=source):
             with self.assertRaises(HTTPException) as caught:
