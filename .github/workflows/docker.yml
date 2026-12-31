@@ -55,11 +55,23 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Generate immutable image tags
+        id: image_meta
+        run: |
+          echo "sha=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y%m%d-%H%M%S)" >> "$GITHUB_OUTPUT"
+
       - name: Build and publish image
         uses: docker/build-push-action@v6
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
-          tags: ghcr.io/ztesfyfi/hkmtv:latest
+          build-args: |
+            BUILD_SHA=${{ github.sha }}
+          tags: |
+            ghcr.io/ztesfyfi/hkmtv:latest
+            ghcr.io/ztesfyfi/hkmtv:sha-${{ steps.image_meta.outputs.sha }}
+            ghcr.io/ztesfyfi/hkmtv:date-${{ steps.image_meta.outputs.date }}
           labels: |
             org.opencontainers.image.source=https://github.com/ztesfyfi/HKMTV
+            org.opencontainers.image.revision=${{ github.sha }}
