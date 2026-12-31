@@ -359,6 +359,23 @@ def set_collector_interval_days(days):
         c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
         c.execute("INSERT INTO app_settings(key,value) VALUES('collector_interval_days',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(days),))
 
+def collector_next_run():
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        row=c.execute("SELECT value FROM app_settings WHERE key='collector_next_run'").fetchone()
+    if not row:
+        return ""
+    try:
+        parsed=datetime.fromisoformat(row["value"])
+        return parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
+    except (TypeError,ValueError):
+        return ""
+
+def set_collector_next_run(value):
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        c.execute("INSERT INTO app_settings(key,value) VALUES('collector_next_run',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(value,))
+
 async def execute_collection(mode="all"):
     if collector_lock.locked() or probe_operation_lock.locked():
         raise HTTPException(409,"收集或检测任务正在运行，请稍后查看状态")
@@ -384,11 +401,16 @@ async def execute_collection(mode="all"):
             collector_state.update(last_error=str(exc)[:500])
             raise
         finally:
-            collector_state.update(running=False,stage="已完成",finished_at=now(),
-                next_run=datetime.fromtimestamp(time.time()+collector_interval_days()*86400,timezone.utc).isoformat(timespec="seconds"))
+            next_run=datetime.fromtimestamp(time.time()+collector_interval_days()*86400,timezone.utc).isoformat(timespec="seconds")
+            set_collector_next_run(next_run)
+            collector_state.update(running=False,stage="已完成",finished_at=now(),next_run=next_run)
 
 async def collector_scheduler():
-    collector_state["next_run"]=datetime.fromtimestamp(time.time()+collector_interval_days()*86400,timezone.utc).isoformat(timespec="seconds")
+    persisted=collector_next_run()
+    if not persisted:
+        persisted=datetime.fromtimestamp(time.time()+collector_interval_days()*86400,timezone.utc).isoformat(timespec="seconds")
+        set_collector_next_run(persisted)
+    collector_state["next_run"]=persisted
     while True:
         await asyncio.sleep(10)
         if collector_state["running"]: continue
@@ -397,8 +419,9 @@ async def collector_scheduler():
             if time.time()>=due: await execute_collection()
         except HTTPException: pass
         except Exception as exc:
-            collector_state.update(last_error=str(exc)[:500],finished_at=now(),
-                next_run=datetime.fromtimestamp(time.time()+collector_interval_days()*86400,timezone.utc).isoformat(timespec="seconds"))
+            next_run=datetime.fromtimestamp(time.time()+collector_interval_days()*86400,timezone.utc).isoformat(timespec="seconds")
+            set_collector_next_run(next_run)
+            collector_state.update(last_error=str(exc)[:500],finished_at=now(),next_run=next_run)
 
 @asynccontextmanager
 async def lifespan(app):
@@ -543,8 +566,10 @@ def update_collector_settings(p:dict,authorization:str|None=Header(default=None)
     except Exception: raise HTTPException(400,"扫描间隔必须是整数天")
     if days<1 or days>365: raise HTTPException(400,"扫描间隔范围为 1 至 365 天")
     set_collector_interval_days(days)
-    collector_state["next_run"]=datetime.fromtimestamp(time.time()+days*86400,timezone.utc).isoformat(timespec="seconds")
-    return {"interval_days":days,"next_run":collector_state["next_run"]}
+    next_run=datetime.fromtimestamp(time.time()+days*86400,timezone.utc).isoformat(timespec="seconds")
+    set_collector_next_run(next_run)
+    collector_state["next_run"]=next_run
+    return {"interval_days":days,"next_run":next_run}
 
 @app.get("/api/collector/status")
 def get_collector_status(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
