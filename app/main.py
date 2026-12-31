@@ -615,16 +615,21 @@ def update_source(sid:int,p:SourceIn,authorization:str|None=Header(default=None)
     try:
         hosts=host_set(p.url,p.allowed_hosts); validate_url(p.url,set(hosts))
     except Exception as e: raise HTTPException(400,str(e))
-    with db() as c:
-        old=c.execute("SELECT url FROM sources WHERE id=?",(sid,)).fetchone()
-        if not old: raise HTTPException(404,"频道不存在")
-        changed=old["url"]!=p.url
-        c.execute("""UPDATE sources SET name=?,region=?,url=?,logo=?,user_agent=?,referer=?,allowed_hosts=?,enabled=?,
-            status=CASE WHEN ? THEN '未检测' ELSE status END,
-            failure_count=CASE WHEN ? THEN 0 ELSE failure_count END,
-            auto_disabled=CASE WHEN ? THEN 0 ELSE auto_disabled END WHERE id=?""",
-            (p.name,p.region,p.url,p.logo,p.user_agent,p.referer,json.dumps(hosts),int(p.enabled),
-             int(changed),int(changed),int(changed),sid))
+    try:
+        with db() as c:
+            old=c.execute("SELECT url FROM sources WHERE id=?",(sid,)).fetchone()
+            if not old: raise HTTPException(404,"频道不存在")
+            duplicate=c.execute("SELECT id FROM sources WHERE url=? AND id<>?",(p.url,sid)).fetchone()
+            if duplicate: raise HTTPException(409,"这个频道 URL 已存在")
+            changed=old["url"]!=p.url
+            c.execute("""UPDATE sources SET name=?,region=?,url=?,logo=?,user_agent=?,referer=?,allowed_hosts=?,enabled=?,
+                status=CASE WHEN ? THEN '未检测' ELSE status END,
+                failure_count=CASE WHEN ? THEN 0 ELSE failure_count END,
+                auto_disabled=CASE WHEN ? THEN 0 ELSE auto_disabled END WHERE id=?""",
+                (p.name,p.region,p.url,p.logo,p.user_agent,p.referer,json.dumps(hosts),int(p.enabled),
+                 int(changed),int(changed),int(changed),sid))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409,"这个频道 URL 已存在")
     return get_source(sid)
 
 @app.delete("/api/sources/{sid}")
