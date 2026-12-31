@@ -59,6 +59,27 @@ class ManualM3UImportExportTests(unittest.TestCase):
         self.assertEqual(row["url"], "https://stream.example/live/abc?token=secret")
         self.assertEqual(row["status"], "未检测")
 
+    def test_fallback_region_does_not_filter_recognized_regions(self):
+        text = (
+            "#EXTM3U\n"
+            "#EXTINF:-1,CCTV-1\n"
+            "https://stream.example/live/cctv\n"
+            "#EXTINF:-1,香港翡翠台\n"
+            "https://stream.example/live/hk\n"
+            "#EXTINF:-1,未知频道\n"
+            "https://stream.example/live/unknown\n"
+        )
+        result = self.call_import(text, fallback_region="澳门")
+        self.assertEqual(result["added"], 3)
+        with main.db() as conn:
+            rows = {
+                row["name"]: row["region"]
+                for row in conn.execute("SELECT name,region FROM sources")
+            }
+        self.assertEqual(rows["CCTV-1"], "中国大陆")
+        self.assertEqual(rows["香港翡翠台"], "香港")
+        self.assertEqual(rows["未知频道"], "澳门")
+
     def test_reimport_reports_duplicate_without_creating_second_row(self):
         text = "#EXTM3U\n#EXTINF:-1,测试频道\nhttps://stream.example/live/abc\n"
         self.call_import(text)
