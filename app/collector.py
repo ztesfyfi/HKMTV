@@ -1,4 +1,4 @@
-import ipaddress, json, os, re, socket, sqlite3, time
+import asyncio, ipaddress, json, os, re, socket, sqlite3, time
 from datetime import datetime, timezone
 from urllib.parse import urlparse, urljoin
 import httpx
@@ -284,6 +284,8 @@ async def verify_and_import_candidates(feed_ids=None):
     return {"checked": checked, "available": available, "failed": failed, "added": added}
 
 
+COLLECTION_FEED_CONCURRENCY=4
+
 async def collect_all(progress_callback=None, mode="all"):
     discovery = {"discovered": 0, "new_sources": 0, "skipped": True} if mode == "fixed" else None
     if mode != "fixed":
@@ -296,9 +298,11 @@ async def collect_all(progress_callback=None, mode="all"):
         else:
             ids = [r[0] for r in c.execute("SELECT id FROM collection_feeds WHERE enabled=1").fetchall()]
     if progress_callback: progress_callback("扫描固定来源与新发现来源")
-    results = []
-    for feed_id in ids:
-        results.append(await collect_feed(feed_id))
+    semaphore=asyncio.Semaphore(COLLECTION_FEED_CONCURRENCY)
+    async def collect_bounded(feed_id):
+        async with semaphore:
+            return await collect_feed(feed_id)
+    results = await asyncio.gather(*(collect_bounded(feed_id) for feed_id in ids))
     if progress_callback: progress_callback("检测可用性并自动导入")
     verification = await verify_and_import_candidates(feed_ids=ids if mode == "fixed" else None)
     return {"feeds": len(results), "discovery": discovery, **verification, "results": results}

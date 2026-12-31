@@ -25,6 +25,38 @@ class FeedSourceTypeTests(unittest.IsolatedAsyncioTestCase):
         self.db_patch.stop()
         self.tmp.cleanup()
 
+    async def test_feed_collection_runs_with_bounded_concurrency(self):
+        feed_ids = []
+        with collector._db() as c:
+            for index in range(8):
+                cur = c.execute(
+                    "INSERT INTO collection_feeds(name,url,region,created_at,source_type) VALUES(?,?,?,?,?)",
+                    (f"Fixed {index}", f"https://fixed{index}.example/list.m3u", "全部",
+                     collector._now(), "fixed"),
+                )
+                feed_ids.append(cur.lastrowid)
+
+        active = 0
+        max_active = 0
+
+        async def collect(feed_id):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.005)
+            active -= 1
+            return {"feed_id": feed_id, "added": 0}
+
+        with patch.object(collector, "collect_feed", side_effect=collect), \
+             patch.object(collector, "verify_and_import_candidates",
+                          new=AsyncMock(return_value={"checked": 0})):
+            result = await collector.collect_all(mode="fixed")
+
+        self.assertEqual(result["feeds"], 8)
+        self.assertGreater(max_active, 1)
+        self.assertLessEqual(max_active, collector.COLLECTION_FEED_CONCURRENCY)
+        self.assertEqual([item["feed_id"] for item in result["results"]], feed_ids)
+
     async def test_fixed_mode_skips_discovered_feeds(self):
         with collector._db() as c:
             c.execute(
