@@ -827,8 +827,12 @@ def import_sources_json(p:dict,authorization:str|None=Header(default=None),x_adm
                 if not isinstance(value,str) or len(value)>limit or "\r" in value or "\n" in value:
                     raise ValueError(field+" 长度超限或包含非法换行")
             enabled=item.get("enabled",True)
+            # SQLite exports enabled as 0/1; accept those exact integers so
+            # backups produced by /api/sources/export can be restored directly.
+            if isinstance(enabled,int) and not isinstance(enabled,bool) and enabled in (0,1):
+                enabled=bool(enabled)
             if not isinstance(enabled,bool):
-                raise ValueError("enabled 必须是布尔值")
+                raise ValueError("enabled 必须是布尔值或 0/1")
             hosts=host_set(url,"")
             validate_url(url,set(hosts))
             with db() as c:
