@@ -757,13 +757,35 @@ def cancel_check_all(authorization:str|None=Header(default=None),x_admin_token:s
     check_cancel_event.set()
     return {"cancel_requested":True}
 @app.get("/playlist.m3u",response_class=PlainTextResponse)
-def playlist(mode:str=Query(default="direct",pattern="^(direct|proxy)$")):
-    with db() as c: rows=c.execute("SELECT * FROM sources WHERE enabled=1 AND status IN ('分片可访问','复检失败') ORDER BY region,name").fetchall()
+def playlist(
+    mode:str=Query(default="direct",pattern="^(direct|proxy)$"),
+    grace:bool=False,
+    duplicates:str=Query(default="all",pattern="^(all|fastest)$"),
+):
+    status_filter="status IN ('分片可访问','复检失败')" if grace else "status='分片可访问'"
+    with db() as c:
+        rows=c.execute(
+            "SELECT * FROM sources WHERE enabled=1 AND "+status_filter+" ORDER BY region,name",
+        ).fetchall()
+    if duplicates=="fastest":
+        selected={}
+        for row in rows:
+            item=row_dict(row)
+            normalized_name=" ".join((item["name"] or "").casefold().split())
+            key=(item["region"],normalized_name)
+            latency=item["latency_ms"] if item["latency_ms"] is not None else float("inf")
+            score=(item["status"]!="分片可访问",latency,item["id"])
+            previous=selected.get(key)
+            if previous is None or score<previous[0]:
+                selected[key]=(score,item)
+        rows=[item[1] for item in selected.values()]
+        rows.sort(key=lambda item:(item["region"],item["name"].casefold(),item["id"]))
     lines=["#EXTM3U"]
-    for r in rows:
-        s=row_dict(r); logo=(' tvg-logo="'+s["logo"]+'"') if s["logo"] else ""
-        lines.append('#EXTINF:-1 tvg-name="'+s["name"]+'"'+logo+' group-title="'+s["region"]+'",'+s["name"])
-        lines.append(proxy_url(s["id"],s["url"],True) if mode=="proxy" else s["url"])
+    for row in rows:
+        item=row if isinstance(row,dict) else row_dict(row)
+        logo=(' tvg-logo="'+item["logo"]+'"') if item["logo"] else ""
+        lines.append('#EXTINF:-1 tvg-name="'+item["name"]+'"'+logo+' group-title="'+item["region"]+'",'+item["name"])
+        lines.append(proxy_url(item["id"],item["url"],True) if mode=="proxy" else item["url"])
     return "\n".join(lines)+"\n"
 async def stream_response(target,hosts,headers,range_header=None):
     client=httpx.AsyncClient(timeout=TIMEOUT,follow_redirects=False,trust_env=False)
