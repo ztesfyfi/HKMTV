@@ -34,7 +34,8 @@ DEFAULT_FEEDS = [
 ]
 
 def _db():
-    c = sqlite3.connect(DB_PATH)
+    c = sqlite3.connect(DB_PATH, timeout=5.0)
+    c.execute("PRAGMA busy_timeout=5000")
     c.row_factory = sqlite3.Row
     return c
 
@@ -92,6 +93,10 @@ def _region(info, name, rules=None):
     return None
 
 def parse_m3u(text, only_region=None):
+    # Only parse confirmed M3U documents; stream URLs themselves need not have
+    # a playlist extension (many providers use /live/<id> or tokenized paths).
+    if not text.lstrip().startswith("#EXTM3U"):
+        return []
     entries, info, name = [], "", ""
     region_rules = _load_region_rules()
     for raw in text.splitlines():
@@ -101,11 +106,11 @@ def parse_m3u(text, only_region=None):
         if line.startswith("#EXTINF"):
             info = line
             name = line.split(",", 1)[1].strip() if "," in line else ""
-        elif not line.startswith("#") and line.startswith(("http://", "https://")):
-            region = _region(info, name, region_rules) or (only_region if only_region and only_region != "全部" else None)
-            if region and (not only_region or only_region == "全部" or region == only_region):
-                p = urlparse(line)
-                if p.scheme in ("http", "https") and p.hostname and re.search(r"\.m3u8?(?:$|[?#])", p.path + ("?" + p.query if p.query else ""), re.I):
+        elif not line.startswith("#"):
+            p = urlparse(line)
+            if p.scheme in ("http", "https") and p.hostname and not p.username and not p.password:
+                region = _region(info, name, region_rules) or (only_region if only_region and only_region != "全部" else None)
+                if region and (not only_region or only_region == "全部" or region == only_region):
                     logo = re.search(r'tvg-logo="([^"]*)"', info)
                     entries.append({"name": (name or p.hostname)[:80], "region": region,
                                     "url": line, "logo": logo.group(1)[:2048] if logo else ""})
@@ -132,6 +137,7 @@ def extract_playlist_links(page, base_url):
 
 def init_collector_db():
     with _db() as c:
+        c.execute("PRAGMA journal_mode=WAL")
         c.execute("""CREATE TABLE IF NOT EXISTS collection_feeds(
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL UNIQUE,
             region TEXT NOT NULL DEFAULT '全部', enabled INTEGER NOT NULL DEFAULT 1,
@@ -263,7 +269,7 @@ async def verify_and_import_candidates(feed_ids=None):
             with _db() as c:
                 exists = c.execute("SELECT id FROM sources WHERE url=?", (item["url"],)).fetchone()
                 if not exists:
-                    cur = c.execute("""INSERT INTO sources
+                    cur = c.execute("""INSERT OR IGNORE INTO sources
                         (name,region,url,logo,allowed_hosts,enabled,status,created_at)
                         VALUES(?,?,?,?,?,1,'清单可访问',?)""",
                         (item["name"], item["region"], item["url"], item["logo"],

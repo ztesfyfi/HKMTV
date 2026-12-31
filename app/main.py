@@ -15,11 +15,15 @@ MAX_BYTES=2*1024*1024
 REGIONS={"中国大陆","香港","澳门","台湾"}
 
 def db():
-    c=sqlite3.connect(DB_PATH); c.row_factory=sqlite3.Row; return c
+    c=sqlite3.connect(DB_PATH,timeout=5.0)
+    c.execute("PRAGMA busy_timeout=5000")
+    c.row_factory=sqlite3.Row
+    return c
 def now(): return datetime.now(timezone.utc).isoformat(timespec="seconds")
 def init_db():
     os.makedirs(os.path.dirname(DB_PATH) or ".",exist_ok=True)
     with db() as c:
+        c.execute("PRAGMA journal_mode=WAL")
         c.execute("""CREATE TABLE IF NOT EXISTS sources(
         id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,region TEXT NOT NULL,url TEXT NOT NULL,
         logo TEXT DEFAULT '',user_agent TEXT DEFAULT '',referer TEXT DEFAULT '',allowed_hosts TEXT NOT NULL,
@@ -35,6 +39,16 @@ def init_db():
             checked_at REAL NOT NULL, success INTEGER NOT NULL,
             status TEXT NOT NULL, latency_ms INTEGER NOT NULL DEFAULT 0,
             error TEXT NOT NULL DEFAULT '')""")
+        # Repair legacy duplicate URLs before enforcing uniqueness; retain the oldest row
+        # and move its probe history to that surviving source record.
+        c.execute("""UPDATE probe_history SET source_id=(
+            SELECT MIN(s2.id) FROM sources s1 JOIN sources s2 ON s1.url=s2.url
+            WHERE s1.id=probe_history.source_id
+        ) WHERE source_id IN (SELECT id FROM sources WHERE id NOT IN (
+            SELECT MIN(id) FROM sources GROUP BY url
+        ))""")
+        c.execute("DELETE FROM sources WHERE id NOT IN (SELECT MIN(id) FROM sources GROUP BY url)")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sources_url_unique ON sources(url)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_probe_history_source_time ON probe_history(source_id,checked_at)")
         c.execute("DELETE FROM probe_history WHERE checked_at < ?",(time.time()-90*86400,))
 
@@ -296,6 +310,7 @@ def rewrite_playlist(txt,sid,base,hosts):
 COLLECTOR_DEFAULT_DAYS=1
 collector_state={"running":False,"stage":"空闲","started_at":"","finished_at":"","last_result":None,"last_error":"","next_run":""}
 collector_lock=asyncio.Lock()
+probe_operation_lock=asyncio.Lock()
 check_state={"running":False,"total":0,"completed":0,"available":0,"failed":0,"auto_disabled":0,
              "cancelled":False,"started_at":"","finished_at":"","results":[]}
 check_cancel_event=None
@@ -308,16 +323,17 @@ async def run_check_all():
     check_state.update(running=True,total=0,completed=0,available=0,failed=0,auto_disabled=0,
                        cancelled=False,started_at=now(),finished_at="",results=[])
     try:
-        with db() as c:
-            ids=[r[0] for r in c.execute("SELECT id FROM sources WHERE enabled=1 OR auto_disabled=1").fetchall()]
-        check_state["total"]=len(ids)
-        def on_progress(result,completed,total):
-            check_state["completed"]=completed
-            check_state["results"].append(result)
-            if result["status"]=="分片可访问": check_state["available"]+=1
-            elif result["status"]=="连续失败停用": check_state["auto_disabled"]+=1
-            elif result["status"] in ("检测失败","复检失败"): check_state["failed"]+=1
-        await check_sources(ids,concurrency=5,progress_callback=on_progress,cancel_event=event)
+        async with probe_operation_lock:
+            with db() as c:
+                ids=[r[0] for r in c.execute("SELECT id FROM sources WHERE enabled=1 OR auto_disabled=1").fetchall()]
+            check_state["total"]=len(ids)
+            def on_progress(result,completed,total):
+                check_state["completed"]=completed
+                check_state["results"].append(result)
+                if result["status"]=="分片可访问": check_state["available"]+=1
+                elif result["status"]=="连续失败停用": check_state["auto_disabled"]+=1
+                elif result["status"] in ("检测失败","复检失败"): check_state["failed"]+=1
+            await check_sources(ids,concurrency=5,progress_callback=on_progress,cancel_event=event)
     except Exception as exc:
         check_state["error"]=str(exc)[:500]
     finally:
@@ -340,9 +356,10 @@ def set_collector_interval_days(days):
         c.execute("INSERT INTO app_settings(key,value) VALUES('collector_interval_days',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(days),))
 
 async def execute_collection(mode="all"):
-    if collector_lock.locked():
-        raise HTTPException(409,"自动收集正在运行，请稍后查看状态")
-    async with collector_lock:
+    if collector_lock.locked() or probe_operation_lock.locked():
+        raise HTTPException(409,"收集或检测任务正在运行，请稍后查看状态")
+    async with probe_operation_lock:
+      async with collector_lock:
         collector_state.update(running=True,stage="准备启动",started_at=now(),last_error="")
         try:
             result=await collect_all(lambda stage: collector_state.update(stage=stage), mode=mode)
@@ -551,9 +568,9 @@ def approve_candidate(candidate_id:int,authorization:str|None=Header(default=Non
         try:
             hosts=host_set(item["url"]); validate_url(item["url"],set(hosts))
         except Exception as e: raise HTTPException(400,str(e))
-        cur=c.execute("INSERT INTO sources(name,region,url,logo,allowed_hosts,enabled,status,created_at) VALUES(?,?,?,?,?,1,'未检测',?)",(item["name"],item["region"],item["url"],item["logo"],json.dumps(hosts),now()))
+        cur=c.execute("INSERT OR IGNORE INTO sources(name,region,url,logo,allowed_hosts,enabled,status,created_at) VALUES(?,?,?,?,?,1,'未检测',?)",(item["name"],item["region"],item["url"],item["logo"],json.dumps(hosts),now()))
         c.execute("UPDATE collected_candidates SET status='已导入' WHERE id=?",(candidate_id,))
-        sid=cur.lastrowid
+        sid=cur.lastrowid if cur.rowcount else c.execute("SELECT id FROM sources WHERE url=?",(item["url"],)).fetchone()["id"]
     return get_source(sid)
 
 @app.post("/api/collector/candidates/{candidate_id}/reject")
@@ -583,10 +600,13 @@ def add_source(p:SourceIn,authorization:str|None=Header(default=None),x_admin_to
     try:
         hosts=host_set(p.url,p.allowed_hosts); validate_url(p.url,set(hosts))
     except Exception as e: raise HTTPException(400,str(e))
-    with db() as c:
-        cur=c.execute("INSERT INTO sources(name,region,url,logo,user_agent,referer,allowed_hosts,enabled,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-        (p.name,p.region,p.url,p.logo,p.user_agent,p.referer,json.dumps(hosts),int(p.enabled),now()))
-        sid=cur.lastrowid
+    try:
+        with db() as c:
+            cur=c.execute("INSERT OR IGNORE INTO sources(name,region,url,logo,user_agent,referer,allowed_hosts,enabled,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (p.name,p.region,p.url,p.logo,p.user_agent,p.referer,json.dumps(hosts),int(p.enabled),now()))
+            sid=cur.lastrowid if cur.rowcount else c.execute("SELECT id FROM sources WHERE url=?",(p.url,)).fetchone()["id"]
+    except sqlite3.IntegrityError:
+        raise HTTPException(409,"这个频道 URL 已存在")
     return get_source(sid)
 @app.put("/api/sources/{sid}")
 def update_source(sid:int,p:SourceIn,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
@@ -595,16 +615,21 @@ def update_source(sid:int,p:SourceIn,authorization:str|None=Header(default=None)
     try:
         hosts=host_set(p.url,p.allowed_hosts); validate_url(p.url,set(hosts))
     except Exception as e: raise HTTPException(400,str(e))
-    with db() as c:
-        old=c.execute("SELECT url FROM sources WHERE id=?",(sid,)).fetchone()
-        if not old: raise HTTPException(404,"频道不存在")
-        changed=old["url"]!=p.url
-        c.execute("""UPDATE sources SET name=?,region=?,url=?,logo=?,user_agent=?,referer=?,allowed_hosts=?,enabled=?,
-            status=CASE WHEN ? THEN '未检测' ELSE status END,
-            failure_count=CASE WHEN ? THEN 0 ELSE failure_count END,
-            auto_disabled=CASE WHEN ? THEN 0 ELSE auto_disabled END WHERE id=?""",
-            (p.name,p.region,p.url,p.logo,p.user_agent,p.referer,json.dumps(hosts),int(p.enabled),
-             int(changed),int(changed),int(changed),sid))
+    try:
+        with db() as c:
+            old=c.execute("SELECT url FROM sources WHERE id=?",(sid,)).fetchone()
+            if not old: raise HTTPException(404,"频道不存在")
+            duplicate=c.execute("SELECT id FROM sources WHERE url=? AND id<>?",(p.url,sid)).fetchone()
+            if duplicate: raise HTTPException(409,"这个频道 URL 已存在")
+            changed=old["url"]!=p.url
+            c.execute("""UPDATE sources SET name=?,region=?,url=?,logo=?,user_agent=?,referer=?,allowed_hosts=?,enabled=?,
+                status=CASE WHEN ? THEN '未检测' ELSE status END,
+                failure_count=CASE WHEN ? THEN 0 ELSE failure_count END,
+                auto_disabled=CASE WHEN ? THEN 0 ELSE auto_disabled END WHERE id=?""",
+                (p.name,p.region,p.url,p.logo,p.user_agent,p.referer,json.dumps(hosts),int(p.enabled),
+                 int(changed),int(changed),int(changed),sid))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409,"这个频道 URL 已存在")
     return get_source(sid)
 
 @app.delete("/api/sources/{sid}")
@@ -622,7 +647,7 @@ async def check_source(sid:int,authorization:str|None=Header(default=None),x_adm
 async def check_all(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     global check_task
     admin(authorization,x_admin_token)
-    if check_state["running"]: raise HTTPException(409,"检测任务正在运行")
+    if check_state["running"] or collector_state["running"] or probe_operation_lock.locked(): raise HTTPException(409,"收集或检测任务正在运行")
     check_state.update(running=True,error="")
     check_task=asyncio.create_task(run_check_all())
     return {"started":True}
