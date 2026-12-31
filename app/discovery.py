@@ -1,7 +1,7 @@
 import asyncio, html, json, os, re
 from urllib.parse import quote, parse_qs, urlparse
 import httpx
-from .collector import _db, _now, validate_feed_url
+from .collector import _db, _now, validate_feed_url, _load_region_rules, _region as _detect_region
 
 UA = {"User-Agent": "HKMTV-Discovery/1.0", "Accept": "application/vnd.github+json,text/html,*/*"}
 QUERIES = [
@@ -12,12 +12,8 @@ QUERIES = [
 ]
 
 def _region(text):
-    t = text.lower()
-    if re.search(r"香港|hong.?kong|\bhk\b", t): return "香港"
-    if re.search(r"澳门|澳門|macau|macao|\bmo\b", t): return "澳门"
-    if re.search(r"台湾|臺灣|taiwan|\btw\b", t): return "台湾"
-    if re.search(r"中国大陆|中國大陸|china|\bcn\b", t): return "中国大陆"
-    return "全部"
+    # Share collector's built-in heuristics and persisted keyword overrides.
+    return _detect_region("", text, _load_region_rules()) or "全部"
 
 def _search_links(page):
     found = set()
@@ -53,7 +49,9 @@ async def discover_public_sources():
                     if path.endswith((".m3u", ".m3u8")) or any(x in (p.hostname + path).lower() for x in ("iptv", "playlist", "github.com", "gitlab.com")):
                         try:
                             validate_feed_url(url)
-                            discovered[url] = ("网页发现：" + (p.hostname or "公开来源"), url, region)
+                            detected_region = _region((p.hostname or "") + " " + p.path + " " + url)
+                            discovered[url] = ("网页发现：" + (p.hostname or "公开来源"), url,
+                                               detected_region if detected_region != "全部" else region)
                         except Exception:
                             continue
             except Exception as exc:
