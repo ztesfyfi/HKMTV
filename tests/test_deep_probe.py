@@ -51,9 +51,10 @@ class DeepProbeTests(unittest.IsolatedAsyncioTestCase):
                 {}, master, "https://example.com/master.m3u8",
                 {"example.com"}, {},
             )
-        fetch_child.assert_awaited_once_with(
-            "https://example.com/variant/index.m3u8", {"example.com"}, {},
-        )
+        fetch_child.assert_awaited_once()
+        self.assertEqual(fetch_child.await_args.args[0], "https://example.com/variant/index.m3u8")
+        self.assertEqual(fetch_child.await_args.args[2], {})
+        self.assertIn("cdn.example.net", fetch_child.await_args.args[1])
         self.assertEqual(probe.await_count, 2)
         self.assertIn("2个", result)
 
