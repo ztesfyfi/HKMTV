@@ -72,6 +72,11 @@ def init_db():
         c.execute("DELETE FROM sources WHERE id NOT IN (SELECT MIN(id) FROM sources GROUP BY url)")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sources_url_unique ON sources(url)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_probe_history_source_time ON probe_history(source_id,checked_at)")
+        c.execute("""CREATE TABLE IF NOT EXISTS admin_audit(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,created_at TEXT NOT NULL,
+            client_ip TEXT NOT NULL,method TEXT NOT NULL,path TEXT NOT NULL,
+            outcome TEXT NOT NULL)""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit(created_at)")
         c.execute("DELETE FROM probe_history WHERE checked_at < ?",(time.time()-90*86400,))
 
 def public_ip_check(host):
@@ -115,11 +120,45 @@ def host_set(url,extra=""):
         raise ValueError("频道允许的域名数量不能超过"+str(MAX_ALLOWED_HOSTS_PER_SOURCE))
     return sorted(hosts)
 
-def admin(authorization,x_admin_token):
+ADMIN_AUTH_FAILURE_LIMIT=5
+ADMIN_AUTH_WINDOW_SECONDS=300
+ADMIN_AUTH_BLOCK_SECONDS=300
+_ADMIN_AUTH_FAILURES={}
+
+def audit_admin_request(request,outcome):
+    if request is None:
+        return
+    try:
+        client_ip=request.client.host if request.client else "unknown"
+        with db() as c:
+            c.execute(
+                "INSERT INTO admin_audit(created_at,client_ip,method,path,outcome) VALUES(?,?,?,?,?)",
+                (now(),client_ip,request.method,request.url.path,outcome),
+            )
+            if c.execute("SELECT last_insert_rowid()").fetchone()[0] % 100 == 0:
+                c.execute("DELETE FROM admin_audit WHERE id NOT IN (SELECT id FROM admin_audit ORDER BY id DESC LIMIT 10000)")
+    except sqlite3.Error:
+        pass
+
+def admin(authorization,x_admin_token,request=None):
+    client_ip=request.client.host if request and request.client else "unknown"
+    current=time.monotonic()
+    state=_ADMIN_AUTH_FAILURES.get(client_ip)
+    if state and state["blocked_until"]>current:
+        raise HTTPException(429,"管理员认证失败次数过多，请稍后重试")
+    if not state or current-state["window_start"]>ADMIN_AUTH_WINDOW_SECONDS:
+        state={"window_start":current,"failures":0,"blocked_until":0}
     token=x_admin_token or ""
-    if authorization and authorization.lower().startswith("bearer "): token=authorization[7:]
-    if ADMIN_TOKEN=="change-this-token" or not ADMIN_TOKEN or token!=ADMIN_TOKEN:
+    if authorization and authorization.lower().startswith("bearer "): token=authorization[7:].strip()
+    if ADMIN_TOKEN=="change-this-token" or not ADMIN_TOKEN or not hmac.compare_digest(token,ADMIN_TOKEN):
+        state["failures"]+=1
+        if state["failures"]>=ADMIN_AUTH_FAILURE_LIMIT:
+            state["blocked_until"]=current+ADMIN_AUTH_BLOCK_SECONDS
+        _ADMIN_AUTH_FAILURES[client_ip]=state
+        audit_admin_request(request,"auth_failed")
         raise HTTPException(401,"管理令牌未配置或不正确；请先设置 ADMIN_TOKEN")
+    _ADMIN_AUTH_FAILURES.pop(client_ip,None)
+    audit_admin_request(request,"accepted")
 
 def row_dict(r):
     d=dict(r); d["enabled"]=bool(d["enabled"]); d["allowed_hosts"]=json.loads(d["allowed_hosts"]); return d
@@ -520,9 +559,20 @@ def version():
 @app.get("/",response_class=HTMLResponse)
 def home(): return HTML
 
+@app.get("/api/admin/audit")
+def get_admin_audit(limit:int=Query(default=100,ge=1,le=500),
+                    authorization:str|None=Header(default=None),
+                    x_admin_token:str|None=Header(default=None),request:Request=None):
+    admin(authorization,x_admin_token,request)
+    with db() as c:
+        return [dict(row) for row in c.execute(
+            "SELECT id,created_at,client_ip,method,path,outcome FROM admin_audit ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()]
+
 @app.get("/api/region-rules")
-def get_region_rules(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
-    admin(authorization,x_admin_token)
+def get_region_rules(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
+    admin(authorization,x_admin_token,request)
     with db() as c:
         return [dict(r) for r in c.execute(
             "SELECT keyword,region FROM region_keyword_rules ORDER BY priority,id"
