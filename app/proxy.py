@@ -1,5 +1,6 @@
 """Streaming proxy implementation; dependencies are injected by the application."""
 import httpx
+from urllib.parse import urljoin
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
