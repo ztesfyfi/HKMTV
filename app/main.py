@@ -143,6 +143,10 @@ def audit_admin_request(request,outcome):
 def admin(authorization,x_admin_token,request=None):
     client_ip=request.client.host if request and request.client else "unknown"
     current=time.monotonic()
+    if len(_ADMIN_AUTH_FAILURES)>2048:
+        for old_ip,old_state in list(_ADMIN_AUTH_FAILURES.items()):
+            if old_state["blocked_until"]<=current and current-old_state["window_start"]>ADMIN_AUTH_WINDOW_SECONDS:
+                _ADMIN_AUTH_FAILURES.pop(old_ip,None)
     state=_ADMIN_AUTH_FAILURES.get(client_ip)
     if state and state["blocked_until"]>current:
         raise HTTPException(429,"管理员认证失败次数过多，请稍后重试")
