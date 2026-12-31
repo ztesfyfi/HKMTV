@@ -45,6 +45,22 @@ class BulkOperationResultTests(unittest.IsolatedAsyncioTestCase):
         with main.db() as c:
             self.assertEqual(c.execute("SELECT enabled FROM sources WHERE id=1").fetchone()[0], 0)
 
+    async def test_enable_preserves_recently_verified_statuses(self):
+        with main.db() as c:
+            c.execute("UPDATE sources SET status='分片可访问' WHERE id=1")
+            c.execute("UPDATE sources SET status='复检失败' WHERE id=2")
+        result = await main.bulk_sources(
+            {"action": "enable", "source_ids": [1, 2]},
+            authorization=None,
+            x_admin_token="test-token",
+        )
+        self.assertEqual(result["succeeded"], 2)
+        with main.db() as c:
+            statuses = [r[0] for r in c.execute(
+                "SELECT status FROM sources ORDER BY id"
+            ).fetchall()]
+        self.assertEqual(statuses, ["分片可访问", "复检失败"])
+
     async def test_delete_returns_per_item_success_and_missing(self):
         result = await main.bulk_sources(
             {"action": "delete", "source_ids": [2, 999]},
