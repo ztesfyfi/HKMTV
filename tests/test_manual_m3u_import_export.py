@@ -61,13 +61,13 @@ class ManualM3UImportExportTests(unittest.TestCase):
 
     def test_fallback_region_does_not_filter_recognized_regions(self):
         text = (
-            "#EXTM3U\\n"
-            "#EXTINF:-1,CCTV-1\\n"
-            "https://stream.example/live/cctv\\n"
-            "#EXTINF:-1,香港翡翠台\\n"
-            "https://stream.example/live/hk\\n"
-            "#EXTINF:-1,未知频道\\n"
-            "https://stream.example/live/unknown\\n"
+            "#EXTM3U\n"
+            "#EXTINF:-1,CCTV-1\n"
+            "https://stream.example/live/cctv\n"
+            "#EXTINF:-1,香港翡翠台\n"
+            "https://stream.example/live/hk\n"
+            "#EXTINF:-1,未知频道\n"
+            "https://stream.example/live/unknown\n"
         )
         result = self.call_import(text, fallback_region="澳门")
         self.assertEqual(result["added"], 3)
