@@ -211,7 +211,8 @@ class ProxyStreamingTests(unittest.IsolatedAsyncioTestCase):
         import base64
 
         nested = "https://cdn.example/variant.m3u8?token=a%2Fb&quality=hd"
-        proxied = main.proxy_url(7, nested)
+        with patch("app.main.proxy_signing_key", return_value="test-proxy-key"):
+            proxied = main.proxy_url(7, nested)
         encoded = proxied.split("u=", 1)[1].split("&sig=", 1)[0]
         decoded = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
         self.assertEqual(decoded, nested)
@@ -221,7 +222,9 @@ class ProxyStreamingTests(unittest.IsolatedAsyncioTestCase):
         playlist = """#EXT-X-MAP:URI="https://cdn.example/init.mp4"
 #EXTINF:6,
 https://cdn.example/segment001.ts"""
-        with patch("app.main.public_ip_check"):
+        with patch("app.main.public_ip_check"), patch(
+            "app.main.proxy_signing_key", return_value="test-proxy-key"
+        ):
             rewritten = main.rewrite_playlist(
                 playlist, 7, "https://origin.example/path/master.m3u8",
                 {"origin.example"},
