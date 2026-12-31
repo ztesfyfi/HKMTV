@@ -303,7 +303,7 @@ def proxy_url(sid,url,playlist=False):
     exp=int(time.time())+PROXY_URL_TTL_SECONDS
     payload=str(sid)+"|"+url+"|"+str(exp)
     sig=hmac.new(proxy_signing_key().encode(),payload.encode(),hashlib.sha256).hexdigest()
-    is_pl=playlist or urlparse(url).path.lower().endswith((".m3u8",".m3"))
+    is_pl=playlist or urlparse(url).path.lower().endswith((".m3u8",".m3u"))
     return "/proxy/"+str(sid)+"?u="+enc(url)+"&sig="+sig+"&exp="+str(exp)+("&pl=1" if is_pl else "")
 def allow_public_url(url,hosts):
     host=(urlparse(url).hostname or "").lower().rstrip(".")
