@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from app import main
+from app import collector, main
 
 
 class ManualM3UImportExportTests(unittest.TestCase):
@@ -13,10 +13,12 @@ class ManualM3UImportExportTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = os.path.join(self.tmp.name, "hkmtv.db")
         self.db_patch = patch.object(main, "DB_PATH", self.path)
+        self.collector_db_patch = patch.object(collector, "DB_PATH", self.path)
         self.token_patch = patch.object(main, "ADMIN_TOKEN", "test-token")
         self.host_patch = patch.object(main, "host_set", side_effect=lambda url, extra: [url.split("/")[2]])
         self.validate_patch = patch.object(main, "validate_url", return_value=None)
         self.db_patch.start()
+        self.collector_db_patch.start()
         self.token_patch.start()
         self.host_patch.start()
         self.validate_patch.start()
@@ -25,6 +27,7 @@ class ManualM3UImportExportTests(unittest.TestCase):
     def tearDown(self):
         self.validate_patch.stop()
         self.host_patch.stop()
+        self.collector_db_patch.stop()
         self.token_patch.stop()
         self.db_patch.stop()
         self.tmp.cleanup()
