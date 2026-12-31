@@ -21,7 +21,8 @@ class ProxySigningTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("过期", caught.exception.detail)
 
     async def test_signature_is_bound_to_expiration(self):
-        source = {"id": 4, "enabled": True, "allowed_hosts": ["origin.example"]}
+        source = {"id": 4, "enabled": True, "allowed_hosts": ["origin.example"],
+                  "user_agent": "", "referer": ""}
         key = "independent-test-key"
         target = "https://origin.example/live"
         exp = int(time.time()) + main.PROXY_URL_TTL_SECONDS
