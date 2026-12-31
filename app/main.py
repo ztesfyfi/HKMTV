@@ -579,7 +579,7 @@ def get_region_rules(authorization:str|None=Header(default=None),x_admin_token:s
         ).fetchall()]
 
 @app.post("/api/region-rules")
-def update_region_rules(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def update_region_rules(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     rules=p.get("rules")
     if not isinstance(rules,list) or len(rules)>100:
@@ -609,12 +609,12 @@ def update_region_rules(p:dict,authorization:str|None=Header(default=None),x_adm
     return {"count":len(normalized),"rules":[{"keyword":k,"region":r} for k,r,_ in normalized]}
 
 @app.get("/api/settings")
-def get_settings(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def get_settings(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     return probe_config()
 
 @app.post("/api/settings")
-def update_settings(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def update_settings(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     bounds={"timeout_seconds":(2,60),"retries":(0,5),"retry_delay_ms":(0,5000),"failure_threshold":(1,20),"segment_samples":(1,5)}
     for key,(low,high) in bounds.items():
@@ -627,7 +627,7 @@ def update_settings(p:dict,authorization:str|None=Header(default=None),x_admin_t
     return probe_config()
 
 @app.post("/api/sources/bulk-headers")
-def bulk_headers(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def bulk_headers(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     fields={}
     for key,limit in (("user_agent",512),("referer",2048)):
@@ -652,12 +652,12 @@ def bulk_headers(p:dict,authorization:str|None=Header(default=None),x_admin_toke
     return {"updated":count,"scope":"selected" if ids else "all"}
 
 @app.get("/api/collector/feeds")
-def list_feeds(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def list_feeds(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     with db() as c: return [dict(r) for r in c.execute("SELECT * FROM collection_feeds ORDER BY id DESC").fetchall()]
 
 @app.post("/api/collector/feeds")
-def add_feed(p:FeedIn,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def add_feed(p:FeedIn,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     if p.region not in ("全部", *REGIONS): raise HTTPException(400,"地区必须为全部、中国大陆、香港、澳门或台湾")
     try: validate_feed_url(p.url)
@@ -670,7 +670,7 @@ def add_feed(p:FeedIn,authorization:str|None=Header(default=None),x_admin_token:
     return {"id":fid,"name":p.name,"url":p.url,"region":p.region}
 
 @app.post("/api/collector/feeds/{feed_id}/enabled")
-def set_feed_enabled(feed_id:int,p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def set_feed_enabled(feed_id:int,p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     if not isinstance(p.get("enabled"),bool): raise HTTPException(400,"enabled 必须为布尔值")
     with db() as c: cur=c.execute("UPDATE collection_feeds SET enabled=? WHERE id=?",(int(p["enabled"]),feed_id))
@@ -678,19 +678,19 @@ def set_feed_enabled(feed_id:int,p:dict,authorization:str|None=Header(default=No
     return {"id":feed_id,"enabled":p["enabled"]}
 
 @app.delete("/api/collector/feeds/{feed_id}")
-def delete_feed(feed_id:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def delete_feed(feed_id:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     with db() as c: cur=c.execute("DELETE FROM collection_feeds WHERE id=?",(feed_id,))
     if not cur.rowcount: raise HTTPException(404,"收集来源不存在")
     return {"deleted":feed_id}
 
 @app.get("/api/collector/settings")
-def get_collector_settings(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def get_collector_settings(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     return {"interval_days":collector_interval_days()}
 
 @app.post("/api/collector/settings")
-def update_collector_settings(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def update_collector_settings(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     try: days=int(p.get("interval_days",COLLECTOR_DEFAULT_DAYS))
     except Exception: raise HTTPException(400,"扫描间隔必须是整数天")
@@ -702,24 +702,24 @@ def update_collector_settings(p:dict,authorization:str|None=Header(default=None)
     return {"interval_days":days,"next_run":next_run}
 
 @app.get("/api/collector/status")
-def get_collector_status(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def get_collector_status(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     return {**collector_state,"interval_days":collector_interval_days()}
 
 @app.post("/api/collector/run")
-async def run_collector(p:dict|None=None,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+async def run_collector(p:dict|None=None,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     mode=(p or {}).get("mode","all")
     if mode not in ("all","fixed"): raise HTTPException(400,"mode 必须为 all 或 fixed")
     return await execute_collection(mode)
 
 @app.get("/api/collector/candidates")
-def list_candidates(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def list_candidates(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     with db() as c: return [dict(r) for r in c.execute("SELECT * FROM collected_candidates WHERE status='待审核' ORDER BY region,name").fetchall()]
 
 @app.post("/api/collector/candidates/{candidate_id}/approve")
-def approve_candidate(candidate_id:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def approve_candidate(candidate_id:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     with db() as c:
         item=c.execute("SELECT * FROM collected_candidates WHERE id=? AND status='待审核'",(candidate_id,)).fetchone()
@@ -733,14 +733,14 @@ def approve_candidate(candidate_id:int,authorization:str|None=Header(default=Non
     return get_source(sid)
 
 @app.post("/api/collector/candidates/{candidate_id}/reject")
-def reject_candidate(candidate_id:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def reject_candidate(candidate_id:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     with db() as c: cur=c.execute("UPDATE collected_candidates SET status='已忽略' WHERE id=? AND status='待审核'",(candidate_id,))
     if not cur.rowcount: raise HTTPException(404,"候选直播源不存在或已处理")
     return {"ignored":candidate_id}
 
 @app.get("/api/sources")
-def list_sources(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def list_sources(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     with db() as c:
         rows=c.execute("""SELECT s.*,COALESCE(h.checks_7d,0) AS checks_7d,
@@ -753,7 +753,7 @@ def list_sources(authorization:str|None=Header(default=None),x_admin_token:str|N
             ) h ON h.source_id=s.id ORDER BY s.region,s.name""",(time.time()-7*86400,)).fetchall()
     return [row_dict(r) for r in rows]
 @app.post("/api/sources")
-def add_source(p:SourceIn,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def add_source(p:SourceIn,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     if p.region not in REGIONS: raise HTTPException(400,"地区必须为中国大陆、香港、澳门或台湾")
     try:
@@ -768,7 +768,7 @@ def add_source(p:SourceIn,authorization:str|None=Header(default=None),x_admin_to
         raise HTTPException(409,"这个频道 URL 已存在")
     return get_source(sid)
 @app.put("/api/sources/{sid}")
-def update_source(sid:int,p:SourceIn,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def update_source(sid:int,p:SourceIn,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     if p.region not in REGIONS: raise HTTPException(400,"地区必须为中国大陆、香港、澳门或台湾")
     try:
@@ -792,7 +792,7 @@ def update_source(sid:int,p:SourceIn,authorization:str|None=Header(default=None)
     return get_source(sid)
 
 @app.delete("/api/sources/{sid}")
-def delete_source(sid:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def delete_source(sid:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     with db() as c:
         cur=c.execute("DELETE FROM sources WHERE id=?",(sid,))
@@ -800,10 +800,10 @@ def delete_source(sid:int,authorization:str|None=Header(default=None),x_admin_to
     if not cur.rowcount: raise HTTPException(404,"频道不存在")
     return {"deleted":sid}
 @app.post("/api/sources/{sid}/check")
-async def check_source(sid:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+async def check_source(sid:int,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request); return await check_one(sid)
 @app.post("/api/check-all")
-async def check_all(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+async def check_all(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     global check_task
     admin(authorization,x_admin_token,request)
     if check_state["running"] or collector_state["running"] or probe_operation_lock.locked(): raise HTTPException(409,"收集或检测任务正在运行")
@@ -812,7 +812,7 @@ async def check_all(authorization:str|None=Header(default=None),x_admin_token:st
     return {"started":True}
 
 @app.get("/api/check-all/status")
-def check_all_status(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def check_all_status(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     return {k:v for k,v in check_state.items() if k!="results"} | {
         "details_retained":len(check_state["results"]),
@@ -820,7 +820,7 @@ def check_all_status(authorization:str|None=Header(default=None),x_admin_token:s
     }
 
 @app.post("/api/check-all/cancel")
-def cancel_check_all(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def cancel_check_all(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     if not check_state["running"] or check_cancel_event is None:
         raise HTTPException(409,"当前没有正在运行的检测任务")
@@ -994,7 +994,7 @@ async def proxy(sid:int,u:str,sig:str,exp:int,pl:int=0,request:Request=None):
 
 
 @app.post("/api/sources/{sid}/enabled")
-def set_source_enabled(sid:int,p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+def set_source_enabled(sid:int,p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     if not isinstance(p.get("enabled"),bool): raise HTTPException(400,"enabled 必须为布尔值")
     with db() as c:
@@ -1004,7 +1004,7 @@ def set_source_enabled(sid:int,p:dict,authorization:str|None=Header(default=None
     return get_source(sid)
 
 @app.post("/api/sources/bulk")
-async def bulk_sources(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None)):
+async def bulk_sources(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     ids=p.get("source_ids")
     action=p.get("action")
