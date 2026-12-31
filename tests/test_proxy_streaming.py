@@ -170,6 +170,23 @@ class ProxyStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(FakeClient.instance.response.closed)
         self.assertTrue(FakeClient.instance.closed)
 
+    async def test_proxy_slot_is_released_after_stream_body_finishes(self):
+        released = []
+        with patch("app.main.httpx.AsyncClient", FakeClient), patch(
+            "app.main.allow_public_url", return_value="https://media.example/video.ts"
+        ):
+            response = await main.stream_response(
+                "https://media.example/video.ts",
+                {"media.example"},
+                {},
+                on_close=lambda: released.append(True),
+            )
+            self.assertEqual(released, [])
+            chunks = [chunk async for chunk in response.body_iterator]
+
+        self.assertEqual(b"".join(chunks), b"media-segment")
+        self.assertEqual(released, [True])
+
     async def test_range_header_and_content_range_are_forwarded(self):
         with patch("app.main.httpx.AsyncClient", FakeClient), patch(
             "app.main.allow_public_url", return_value="https://media.example/video.ts"
