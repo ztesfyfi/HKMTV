@@ -311,8 +311,9 @@ COLLECTOR_DEFAULT_DAYS=1
 collector_state={"running":False,"stage":"空闲","started_at":"","finished_at":"","last_result":None,"last_error":"","next_run":""}
 collector_lock=asyncio.Lock()
 probe_operation_lock=asyncio.Lock()
+MAX_CHECK_RESULT_DETAILS=100
 check_state={"running":False,"total":0,"completed":0,"available":0,"failed":0,"auto_disabled":0,
-             "cancelled":False,"started_at":"","finished_at":"","results":[]}
+             "cancelled":False,"started_at":"","finished_at":"","results":[],"results_truncated":False}
 check_cancel_event=None
 check_task=None
 
@@ -321,7 +322,7 @@ async def run_check_all():
     event=asyncio.Event()
     check_cancel_event=event
     check_state.update(running=True,total=0,completed=0,available=0,failed=0,auto_disabled=0,
-                       cancelled=False,started_at=now(),finished_at="",results=[])
+                       cancelled=False,started_at=now(),finished_at="",results=[],results_truncated=False)
     try:
         async with probe_operation_lock:
             with db() as c:
@@ -330,6 +331,9 @@ async def run_check_all():
             def on_progress(result,completed,total):
                 check_state["completed"]=completed
                 check_state["results"].append(result)
+                if len(check_state["results"])>MAX_CHECK_RESULT_DETAILS:
+                    del check_state["results"][:-MAX_CHECK_RESULT_DETAILS]
+                    check_state["results_truncated"]=True
                 if result["status"]=="分片可访问": check_state["available"]+=1
                 elif result["status"]=="连续失败停用": check_state["auto_disabled"]+=1
                 elif result["status"] in ("检测失败","复检失败"): check_state["failed"]+=1
@@ -656,6 +660,7 @@ async def check_all(authorization:str|None=Header(default=None),x_admin_token:st
 def check_all_status(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None)):
     admin(authorization,x_admin_token)
     return {k:v for k,v in check_state.items() if k!="results"} | {
+        "details_retained":len(check_state["results"]),
         "errors":[x for x in check_state["results"] if x.get("error")]
     }
 
@@ -754,7 +759,7 @@ def set_source_enabled(sid:int,p:dict,authorization:str|None=Header(default=None
     admin(authorization,x_admin_token)
     if not isinstance(p.get("enabled"),bool): raise HTTPException(400,"enabled 必须为布尔值")
     with db() as c:
-        cur=c.execute("UPDATE sources SET enabled=?,auto_disabled=CASE WHEN ?=1 THEN 0 ELSE auto_disabled END,failure_count=CASE WHEN ?=1 THEN 0 ELSE failure_count END,status=CASE WHEN ?=1 THEN '未检测' ELSE status END,last_error=CASE WHEN ?=1 THEN '' ELSE last_error END WHERE id=?",
+        cur=c.execute("UPDATE sources SET enabled=?,auto_disabled=CASE WHEN ?=1 THEN 0 ELSE auto_disabled END,failure_count=CASE WHEN ?=1 THEN 0 ELSE failure_count END,status=CASE WHEN ?=1 AND status NOT IN ('分片可访问','复检失败') THEN '未检测' ELSE status END,last_error=CASE WHEN ?=1 THEN '' ELSE last_error END WHERE id=?",
                       (int(p["enabled"]),int(p["enabled"]),int(p["enabled"]),int(p["enabled"]),int(p["enabled"]),sid))
     if not cur.rowcount: raise HTTPException(404,"频道不存在")
     return get_source(sid)
@@ -773,7 +778,7 @@ async def bulk_sources(p:dict,authorization:str|None=Header(default=None),x_admi
             existing={r[0] for r in c.execute("SELECT id FROM sources WHERE id IN ("+",".join("?" for _ in ids)+")",ids).fetchall()}
             if existing:
                 marks=",".join("?" for _ in existing)
-                c.execute("UPDATE sources SET enabled=?,auto_disabled=CASE WHEN ?=1 THEN 0 ELSE auto_disabled END,failure_count=CASE WHEN ?=1 THEN 0 ELSE failure_count END,status=CASE WHEN ?=1 THEN '未检测' ELSE status END,last_error=CASE WHEN ?=1 THEN '' ELSE last_error END WHERE id IN ("+marks+")",
+                c.execute("UPDATE sources SET enabled=?,auto_disabled=CASE WHEN ?=1 THEN 0 ELSE auto_disabled END,failure_count=CASE WHEN ?=1 THEN 0 ELSE failure_count END,status=CASE WHEN ?=1 AND status NOT IN ('分片可访问','复检失败') THEN '未检测' ELSE status END,last_error=CASE WHEN ?=1 THEN '' ELSE last_error END WHERE id IN ("+marks+")",
                           [enabled,enabled,enabled,enabled,enabled]+sorted(existing))
         label="已启用" if enabled else "已停用"
         results=[{"id":sid,"status":label if sid in existing else "频道不存在"} for sid in ids]
