@@ -8,7 +8,7 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from .collector import init_collector_db, validate_feed_url, collect_all
+from .collector import init_collector_db, validate_feed_url, collect_all, parse_m3u
 
 STATIC_DIR=Path(__file__).parent / "static"
 DB_PATH=os.getenv("DATABASE_PATH","/data/hkmtv.db")
@@ -746,6 +746,51 @@ def reject_candidate(candidate_id:int,authorization:str|None=Header(default=None
     with db() as c: cur=c.execute("UPDATE collected_candidates SET status='已忽略' WHERE id=? AND status='待审核'",(candidate_id,))
     if not cur.rowcount: raise HTTPException(404,"候选直播源不存在或已处理")
     return {"ignored":candidate_id}
+
+@app.get("/api/sources/export")
+def export_sources(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
+    admin(authorization,x_admin_token,request)
+    with db() as c:
+        rows=c.execute("""SELECT name,region,url,logo,user_agent,referer,allowed_hosts,
+            enabled,status,status_code,latency_ms,resolution,last_check,last_error,
+            failure_count,auto_disabled,created_at FROM sources ORDER BY region,name,id""").fetchall()
+    return {"exported_at":now(),"count":len(rows),"sources":[dict(row) for row in rows]}
+
+@app.post("/api/sources/import-m3u")
+def import_m3u_text(p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
+    admin(authorization,x_admin_token,request)
+    content=p.get("content")
+    if not isinstance(content,str) or not content.strip():
+        raise HTTPException(400,"请粘贴有效的 M3U 文本")
+    if len(content.encode("utf-8"))>2*1024*1024:
+        raise HTTPException(413,"M3U 文本不能超过 2 MB")
+    fallback_region=p.get("fallback_region","中国大陆")
+    if fallback_region not in REGIONS:
+        raise HTTPException(400,"默认地区不合法")
+    if not content.lstrip().startswith("#EXTM3U"):
+        raise HTTPException(400,"内容不是以 #EXTM3U 开头的有效播放清单")
+    entries=parse_m3u(content,only_region=fallback_region)
+    if len(entries)>5000:
+        raise HTTPException(413,"单次最多导入 5000 个频道")
+    added=duplicates=invalid=0
+    errors=[]
+    for item in entries:
+        try:
+            hosts=host_set(item["url"],"")
+            validate_url(item["url"],set(hosts))
+            with db() as c:
+                cur=c.execute("""INSERT OR IGNORE INTO sources
+                    (name,region,url,logo,user_agent,referer,allowed_hosts,enabled,status,created_at)
+                    VALUES(?,?,?,?,?,?,?,1,'未检测',?)""",
+                    (item["name"],item["region"],item["url"],item.get("logo",""),"","",
+                     json.dumps(hosts,ensure_ascii=False),now()))
+            if cur.rowcount: added+=1
+            else: duplicates+=1
+        except Exception as exc:
+            invalid+=1
+            if len(errors)<20:
+                errors.append({"name":item.get("name",""),"reason":str(exc)[:240]})
+    return {"parsed":len(entries),"added":added,"duplicates":duplicates,"invalid":invalid,"errors":errors}
 
 @app.get("/api/sources")
 def list_sources(authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):

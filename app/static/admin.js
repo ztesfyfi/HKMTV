@@ -55,3 +55,35 @@ async function loadAll(){await loadVersion();await loadSources();await loadProbe
 function updateSubscriptionUrls(){$('directUrl').textContent=urlFor('direct');$('proxyUrl').textContent=urlFor('proxy')}
 $('playlistDuplicates').addEventListener('change',updateSubscriptionUrls);$('playlistGrace').addEventListener('change',updateSubscriptionUrls);
 refreshAuth();updateSubscriptionUrls();loadAll();setInterval(loadCollectorStatus,4000);
+
+
+async function importM3UText(){
+  const content=$('m3uImportText').value;
+  if(!content.trim()){toast('请先粘贴 M3U 内容',true);return}
+  const button=document.querySelector('button[onclick="importM3UText()"]');
+  if(button)button.disabled=true;
+  try{
+    const result=await api('/api/sources/import-m3u','POST',{
+      content,
+      fallback_region:$('m3uFallbackRegion').value
+    });
+    $('m3uImportResult').textContent='解析 '+result.parsed+' 条；新增 '+result.added+' 条；重复 '+result.duplicates+' 条；无效 '+result.invalid+' 条。';
+    if(result.errors?.length){
+      $('m3uImportResult').textContent+=' 示例错误：'+result.errors.slice(0,3).map(x=>x.name+': '+x.reason).join('；');
+    }
+    toast('M3U 导入完成：新增 '+result.added+' 条');
+    await loadSources();
+  }catch(e){toast(e.message,true);$('m3uImportResult').textContent=e.message}
+  finally{if(button)button.disabled=false}
+}
+async function exportChannelsJSON(){
+  try{
+    const data=await api('/api/sources/export');
+    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json;charset=utf-8'});
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement('a');
+    a.href=url;a.download='hkmtv-channels-'+new Date().toISOString().slice(0,10)+'.json';
+    document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);
+    toast('已导出 '+data.count+' 个频道');
+  }catch(e){toast(e.message,true)}
+}
