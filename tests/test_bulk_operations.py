@@ -17,11 +17,11 @@ class BulkOperationResultTests(unittest.IsolatedAsyncioTestCase):
         self.token_patch.start()
         main.init_db()
         with main.db() as c:
-            for name in ("One", "Two"):
+            for index, name in enumerate(("One", "Two"), start=1):
                 c.execute(
                     """INSERT INTO sources(name,region,url,allowed_hosts,created_at,status,enabled)
                        VALUES(?,?,?,?,?,?,?)""",
-                    (name, "香港", "https://example.com/live.m3u8",
+                    (name, "香港", f"https://example.com/live/{index}.m3u8",
                      '["example.com"]', main.now(), "分片可访问", 1),
                 )
 
