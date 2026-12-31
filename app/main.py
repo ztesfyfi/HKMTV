@@ -34,6 +34,11 @@ def init_db():
         cols={r[1] for r in c.execute("PRAGMA table_info(sources)").fetchall()}
         if "failure_count" not in cols: c.execute("ALTER TABLE sources ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0")
         if "auto_disabled" not in cols: c.execute("ALTER TABLE sources ADD COLUMN auto_disabled INTEGER NOT NULL DEFAULT 0")
+        c.execute("""CREATE TABLE IF NOT EXISTS probe_history(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER NOT NULL,
+            checked_at REAL NOT NULL, success INTEGER NOT NULL,
+            status TEXT NOT NULL, latency_ms INTEGER NOT NULL DEFAULT 0,
+            error TEXT NOT NULL DEFAULT '')""")
         # Repair legacy duplicate URLs before enforcing uniqueness; retain the oldest row
         # and move its probe history to that surviving source record.
         c.execute("""UPDATE probe_history SET source_id=(
@@ -44,11 +49,6 @@ def init_db():
         ))""")
         c.execute("DELETE FROM sources WHERE id NOT IN (SELECT MIN(id) FROM sources GROUP BY url)")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sources_url_unique ON sources(url)")
-        c.execute("""CREATE TABLE IF NOT EXISTS probe_history(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER NOT NULL,
-            checked_at REAL NOT NULL, success INTEGER NOT NULL,
-            status TEXT NOT NULL, latency_ms INTEGER NOT NULL DEFAULT 0,
-            error TEXT NOT NULL DEFAULT '')""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_probe_history_source_time ON probe_history(source_id,checked_at)")
         c.execute("DELETE FROM probe_history WHERE checked_at < ?",(time.time()-90*86400,))
 
