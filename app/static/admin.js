@@ -4,7 +4,7 @@ function token(){return localStorage.getItem('hkmtv_token')||''}
 function toast(msg,error=false){let t=$('toast');t.textContent=msg;t.className='toast show'+(error?' error':'');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.className='toast',2600)}
 async function api(path,method='GET',body){let r=await fetch(path,{method,headers:{'Content-Type':'application/json','X-Admin-Token':token()},body:body===undefined?undefined:JSON.stringify(body)});let d=await r.json().catch(()=>({detail:r.statusText}));if(!r.ok)throw Error(d.detail||r.statusText);return d}
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function switchTab(name){document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===name));document.querySelectorAll('.view').forEach(x=>x.classList.toggle('active',x.id===name));if(name==='channels')loadSources();if(name==='collector'){loadCollector();loadCollectorStatus()}if(name==='settings')loadAdminAudit()}
+function switchTab(name){document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===name));document.querySelectorAll('.view').forEach(x=>x.classList.toggle('active',x.id===name));if(name==='channels')loadSources();if(name==='collector'){loadCollector();loadCollectorStatus()}}
 document.querySelectorAll('.tab').forEach(x=>x.addEventListener('click',()=>switchTab(x.dataset.tab)));
 function saveToken(){localStorage.setItem('hkmtv_token',$('token').value.trim());$('token').value='';refreshAuth();loadAll();toast('令牌已保存')}
 function logout(){localStorage.removeItem('hkmtv_token');refreshAuth();$('loginState').textContent='已退出';toast('已退出登录')}
@@ -89,15 +89,18 @@ async function exportChannelsJSON(){
 }
 
 
-async function loadAdminAudit(){
-  const target=$('adminAuditList');
-  if(!target)return;
-  target.textContent='正在读取审计记录…';
+async function importChannelsJSON(){
+  const file=$('jsonImportFile').files?.[0];
+  if(!file){toast('请先选择 JSON 备份文件',true);return}
+  if(file.size>2*1024*1024){toast('JSON 备份不能超过 2 MB',true);return}
   try{
-    const rows=await api('/api/admin/audit?limit=100');
-    if(!rows.length){target.textContent='暂无管理操作记录';return}
-    target.innerHTML='<div class="tablewrap"><table><thead><tr><th>时间</th><th>客户端 IP</th><th>操作</th><th>路径</th><th>结果</th></tr></thead><tbody>'+
-      rows.map(x=>'<tr><td>'+esc(time(x.created_at))+'</td><td>'+esc(x.client_ip)+'</td><td>'+esc(x.method)+'</td><td>'+esc(x.path)+'</td><td><span class="status '+(x.outcome==='accepted'?'good':'bad')+'">'+(x.outcome==='accepted'?'已认证':'认证失败')+'</span></td></tr>').join('')+
-      '</tbody></table></div>';
-  }catch(e){target.textContent=e.message;toast(e.message,true)}
+    const data=JSON.parse(await file.text());
+    if(!Array.isArray(data.sources))throw Error('JSON 备份缺少 sources 频道数组');
+    if(data.sources.length>5000)throw Error('单次最多导入 5000 个频道');
+    const result=await api('/api/sources/import-json','POST',data);
+    $('m3uImportResult').textContent='JSON 解析 '+result.parsed+' 条；新增 '+result.added+' 条；重复 '+result.duplicates+' 条；无效 '+result.invalid+' 条。';
+    if(result.errors?.length)$('m3uImportResult').textContent+=' 示例错误：'+result.errors.slice(0,3).map(x=>x.name+': '+x.reason).join('；');
+    toast('JSON 恢复完成：新增 '+result.added+' 条');
+    await loadSources();
+  }catch(e){toast(e.message,true);$('m3uImportResult').textContent=e.message}
 }
