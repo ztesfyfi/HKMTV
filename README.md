@@ -51,4 +51,4 @@
 
 ## 技术栈
 
-FastAPI + SQLite + Docker Compose。
+FastAPI + SQLite + Docker Compose；管理后台 HTML、CSS、JavaScript 已拆分为 `app/static/` 静态资源。
