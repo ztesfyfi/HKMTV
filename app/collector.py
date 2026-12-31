@@ -92,7 +92,7 @@ def _region(info, name, rules=None):
         return "中国大陆"
     return None
 
-def parse_m3u(text, only_region=None):
+def parse_m3u(text, only_region=None, fallback_region=None):
     # Only parse confirmed M3U documents; stream URLs themselves need not have
     # a playlist extension (many providers use /live/<id> or tokenized paths).
     if not text.lstrip().startswith("#EXTM3U"):
@@ -109,7 +109,7 @@ def parse_m3u(text, only_region=None):
         elif not line.startswith("#"):
             p = urlparse(line)
             if p.scheme in ("http", "https") and p.hostname and not p.username and not p.password:
-                region = _region(info, name, region_rules) or (only_region if only_region and only_region != "全部" else None)
+                region = _region(info, name, region_rules) or (fallback_region if fallback_region in REGIONS else (only_region if only_region and only_region != "全部" else None))
                 if region and (not only_region or only_region == "全部" or region == only_region):
                     logo = re.search(r'tvg-logo="([^"]*)"', info)
                     entries.append({"name": (name or p.hostname)[:80], "region": region,
