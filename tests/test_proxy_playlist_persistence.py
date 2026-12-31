@@ -1,7 +1,7 @@
 import unittest
 import httpx
 from fastapi import HTTPException
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from app import main
 
@@ -39,7 +39,7 @@ class ProxyPlaylistPersistenceTests(unittest.IsolatedAsyncioTestCase):
         upstream = AsyncMock(return_value=(
             b"#EXTM3U\\n#EXTINF:6,\\nsegment.ts\\n", {}, target, 200,
         ))
-        rewrite = AsyncMock(return_value="#EXTM3U\\n/proxy/11?u=refreshed\\n")
+        rewrite = Mock(return_value="#EXTM3U\\n/proxy/11?u=refreshed\\n")
         with patch("app.main.get_source", return_value=source), \\
              patch("app.main.proxy_signing_key", return_value=key), \\
              patch("app.main.validate_url", return_value=target), \\
@@ -51,7 +51,7 @@ class ProxyPlaylistPersistenceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(first.body, second.body)
         self.assertEqual(upstream.await_count, 1)
-        self.assertEqual(rewrite.await_count, 2)
+        self.assertEqual(rewrite.call_count, 2)
         main._PROXY_PLAYLIST_CACHE.clear()
 
     async def test_playlist_proxy_preserves_upstream_http_status(self):
