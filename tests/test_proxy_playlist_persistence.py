@@ -40,12 +40,7 @@ class ProxyPlaylistPersistenceTests(unittest.IsolatedAsyncioTestCase):
             b"#EXTM3U\\n#EXTINF:6,\\nsegment.ts\\n", {}, target, 200,
         ))
         rewrite = Mock(return_value="#EXTM3U\\n/proxy/11?u=refreshed\\n")
-        with patch("app.main.get_source", return_value=source), \\
-             patch("app.main.proxy_signing_key", return_value=key), \\
-             patch("app.main.validate_url", return_value=target), \\
-             patch("app.main.upstream_bytes", new=upstream), \\
-             patch("app.main.rewrite_playlist", new=rewrite), \\
-             patch("app.main.db", side_effect=lambda: FakeDB([])):
+        with patch("app.main.get_source", return_value=source), patch("app.main.proxy_signing_key", return_value=key), patch("app.main.validate_url", return_value=target), patch("app.main.upstream_bytes", new=upstream), patch("app.main.rewrite_playlist", new=rewrite), patch("app.main.db", side_effect=lambda: FakeDB([])):
             first = await main.proxy(11, main.enc(target), signature, exp=exp, pl=1)
             second = await main.proxy(11, main.enc(target), signature, exp=exp, pl=1)
 
