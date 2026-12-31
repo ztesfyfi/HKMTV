@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -87,7 +88,7 @@ class P0HardeningTests(unittest.IsolatedAsyncioTestCase):
                     duplicate_id = cur.lastrowid
             conn.execute(
                 "INSERT INTO probe_history(source_id,checked_at,success,status) VALUES(?,?,1,?)",
-                (duplicate_id, 1.0, "分片可访问"),
+                (duplicate_id, time.time(), "分片可访问"),
             )
         with patch.object(main, "DB_PATH", legacy_path):
             main.init_db()
@@ -98,7 +99,7 @@ class P0HardeningTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(history["source_id"], rows[0]["id"])
 
     async def test_collection_refuses_to_overlap_probe_operation(self):
-        with main.probe_operation_lock:
+        async with main.probe_operation_lock:
             with self.assertRaises(HTTPException) as raised:
                 await main.execute_collection()
         self.assertEqual(raised.exception.status_code, 409)
