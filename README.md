@@ -22,7 +22,7 @@
 - 输出直连订阅和代理订阅：`/playlist.m3u?mode=direct`、`/playlist.m3u?mode=proxy`。
 - HLS 清单中的相对切片、子播放列表及 URI 属性会改写为代理地址；媒体文件通过流式响应转发。
 - SQLite 持久化使用 WAL 与 5 秒 busy timeout；频道 URL 唯一索引会在升级时清理旧重复项并迁移探测历史；收集与全量检测共用互斥锁。
-- 管理 API 使用令牌；代理链接使用 HMAC 签名。
+- 管理 API 使用令牌；代理链接使用独立 HMAC 签名密钥并在 24 小时后过期。可通过 `PROXY_SIGNING_KEY` 显式设置密钥；未设置时自动生成并保存在 SQLite，避免修改 `ADMIN_TOKEN` 使现有代理签名全部失效。显式更换 `PROXY_SIGNING_KEY` 会使旧代理链接失效。
 
 ## 飞牛 NAS 部署
 
