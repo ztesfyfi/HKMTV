@@ -295,11 +295,16 @@ async def verify_and_import_candidates(feed_ids=None):
 COLLECTION_FEED_CONCURRENCY=4
 
 async def collect_all(progress_callback=None, mode="all"):
-    discovery = {"discovered": 0, "new_sources": 0, "skipped": True} if mode == "fixed" else None
+    discovery = {"discovered": 0, "new_sources": 0, "skipped": True, "status": "skipped", "reason": "本次选择只运行固定来源，未执行网页和 GitHub 发现"} if mode == "fixed" else None
     if mode != "fixed":
         if progress_callback: progress_callback("第二层：搜索公开网页与 GitHub 仓库")
         from .discovery import discover_public_sources
         discovery = await discover_public_sources()
+        discovery_errors = discovery.get("errors") or []
+        discovery_count = int(discovery.get("discovered") or 0)
+        discovery["skipped"] = False
+        discovery["status"] = "failed" if discovery_errors and discovery_count == 0 else ("partial" if discovery_errors else "completed")
+        discovery["reason"] = "；".join(discovery_errors[:3]) if discovery_errors else ""
     with _db() as c:
         if mode == "fixed":
             ids = [r[0] for r in c.execute("SELECT id FROM collection_feeds WHERE enabled=1 AND source_type='fixed'").fetchall()]
