@@ -87,3 +87,20 @@ async function exportChannelsJSON(){
     toast('已导出 '+data.count+' 个频道');
   }catch(e){toast(e.message,true)}
 }
+
+
+async function importChannelsJSON(){
+  const file=$('jsonImportFile').files?.[0];
+  if(!file){toast('请先选择 JSON 备份文件',true);return}
+  if(file.size>2*1024*1024){toast('JSON 备份不能超过 2 MB',true);return}
+  try{
+    const data=JSON.parse(await file.text());
+    if(!Array.isArray(data.sources))throw Error('JSON 备份缺少 sources 频道数组');
+    if(data.sources.length>5000)throw Error('单次最多导入 5000 个频道');
+    const result=await api('/api/sources/import-json','POST',data);
+    $('m3uImportResult').textContent='JSON 解析 '+result.parsed+' 条；新增 '+result.added+' 条；重复 '+result.duplicates+' 条；无效 '+result.invalid+' 条。';
+    if(result.errors?.length)$('m3uImportResult').textContent+=' 示例错误：'+result.errors.slice(0,3).map(x=>x.name+': '+x.reason).join('；');
+    toast('JSON 恢复完成：新增 '+result.added+' 条');
+    await loadSources();
+  }catch(e){toast(e.message,true);$('m3uImportResult').textContent=e.message}
+}
