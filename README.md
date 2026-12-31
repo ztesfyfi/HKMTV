@@ -25,7 +25,7 @@
 - HLS 清单中的相对切片、子播放列表及 URI 属性会改写为代理地址；媒体文件通过流式响应转发。
 - SQLite 持久化使用 WAL 与 5 秒 busy timeout；频道 URL 唯一索引会在升级时清理旧重复项并迁移探测历史；收集与全量检测共用互斥锁。
 - Docker 镜像同时发布 `latest`、`sha-<12位提交号>` 和 `date-<UTC时间>` 标签；后台显示当前构建 SHA，`/api/version` 可查询版本信息。
-- 管理 API 使用令牌；代理链接使用独立 HMAC 签名密钥并在 24 小时后过期。可通过 `PROXY_SIGNING_KEY` 显式设置密钥；未设置时自动生成并保存在 SQLite，避免修改 `ADMIN_TOKEN` 使现有代理签名全部失效。显式更换 `PROXY_SIGNING_KEY` 会使旧代理链接失效。
+- 管理 API 使用令牌；代理链接使用独立 HMAC 签名密钥并在 24 小时后过期。可通过 `PROXY_SIGNING_KEY` 显式设置密钥；未设置时自动生成并保存在 SQLite，避免修改 `ADMIN_TOKEN` 使现有代理签名全部失效。显式更换 `PROXY_SIGNING_KEY` 会使旧代理链接失效。 管理 API 对每个客户端 IP 在 5 分钟内最多允许 5 次失败认证，超限封锁 5 分钟；已认证的管理请求与失败认证写入 SQLite 审计表，可通过 `GET /api/admin/audit?limit=100` 只读查询（最多 500 条）。审计记录不保存令牌或请求正文。反向代理部署时按服务端看到的客户端 IP 限流。
 
 ## 飞牛 NAS 部署
 
