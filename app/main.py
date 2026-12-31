@@ -677,7 +677,11 @@ def add_feed(p:FeedIn,authorization:str|None=Header(default=None),x_admin_token:
 def set_feed_enabled(feed_id:int,p:dict,authorization:str|None=Header(default=None),x_admin_token:str|None=Header(default=None),request:Request=None):
     admin(authorization,x_admin_token,request)
     if not isinstance(p.get("enabled"),bool): raise HTTPException(400,"enabled 必须为布尔值")
-    with db() as c: cur=c.execute("UPDATE collection_feeds SET enabled=? WHERE id=?",(int(p["enabled"]),feed_id))
+    with db() as c: cur=c.execute("""UPDATE collection_feeds SET enabled=?,
+        failure_count=CASE WHEN ?=1 THEN 0 ELSE failure_count END,
+        auto_disabled=CASE WHEN ?=1 THEN 0 ELSE auto_disabled END,
+        last_error=CASE WHEN ?=1 THEN '' ELSE last_error END WHERE id=?""",
+        (int(p["enabled"]),int(p["enabled"]),int(p["enabled"]),int(p["enabled"]),feed_id))
     if not cur.rowcount: raise HTTPException(404,"收集来源不存在")
     return {"id":feed_id,"enabled":p["enabled"]}
 
