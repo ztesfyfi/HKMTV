@@ -16,7 +16,20 @@ ADMIN_TOKEN=os.getenv("ADMIN_TOKEN","change-this-token")
 APP_VERSION=os.getenv("APP_VERSION","dev")
 BUILD_SHA=os.getenv("BUILD_SHA",APP_VERSION)
 TIMEOUT=float(os.getenv("REQUEST_TIMEOUT_SECONDS","12"))
-MAX_BYTES=2*1024*1024
+def bounded_env_int(name,default,minimum,maximum):
+    try: value=int(os.getenv(name,str(default)))
+    except (TypeError,ValueError): value=default
+    return max(minimum,min(maximum,value))
+def bounded_env_float(name,default,minimum,maximum):
+    try: value=float(os.getenv(name,str(default)))
+    except (TypeError,ValueError): value=default
+    return max(minimum,min(maximum,value))
+MAX_BYTES=bounded_env_int("PROXY_PLAYLIST_MAX_BYTES",2*1024*1024,64*1024,16*1024*1024)
+PROXY_CONCURRENCY_LIMIT=bounded_env_int("PROXY_CONCURRENCY_LIMIT",20,1,100)
+PROXY_ACQUIRE_TIMEOUT_SECONDS=bounded_env_float("PROXY_ACQUIRE_TIMEOUT_SECONDS",10,1,60)
+PROXY_PLAYLIST_CACHE_TTL_SECONDS=bounded_env_float("PROXY_PLAYLIST_CACHE_TTL_SECONDS",3,0,10)
+PROXY_STREAM_SEMAPHORE=asyncio.Semaphore(PROXY_CONCURRENCY_LIMIT)
+_PROXY_PLAYLIST_CACHE={}
 PROXY_URL_TTL_SECONDS=24*60*60
 _PROXY_SIGNING_KEY_CACHE={}
 REGIONS={"中国大陆","香港","澳门","台湾"}
@@ -787,12 +800,19 @@ def playlist(
         lines.append('#EXTINF:-1 tvg-name="'+item["name"]+'"'+logo+' group-title="'+item["region"]+'",'+item["name"])
         lines.append(proxy_url(item["id"],item["url"],True) if mode=="proxy" else item["url"])
     return "\n".join(lines)+"\n"
-async def stream_response(target,hosts,headers,range_header=None):
+async def stream_response(target,hosts,headers,range_header=None,on_close=None):
     client=httpx.AsyncClient(timeout=TIMEOUT,follow_redirects=False,trust_env=False)
     current=target
     request_headers={**headers,"Accept-Encoding":"identity"}
     if range_header:
         request_headers["Range"]=range_header
+    released=False
+    def release_once():
+        nonlocal released
+        if not released:
+            released=True
+            if on_close:
+                on_close()
     try:
         for _ in range(5):
             allow_public_url(current,hosts)
@@ -818,7 +838,7 @@ async def stream_response(target,hosts,headers,range_header=None):
                 try:
                     async for chunk in r.aiter_bytes(): yield chunk
                 finally:
-                    await r.aclose(); await client.aclose()
+                    await r.aclose(); await client.aclose(); release_once()
             return StreamingResponse(body(),status_code=r.status_code,
                 media_type=r.headers.get("content-type","application/octet-stream"),
                 headers=response_headers)
@@ -827,11 +847,41 @@ async def stream_response(target,hosts,headers,range_header=None):
         await client.aclose()
         raise
 
+def proxy_playlist_cache_get(key):
+    if PROXY_PLAYLIST_CACHE_TTL_SECONDS<=0:
+        return None
+    entry=_PROXY_PLAYLIST_CACHE.get(key)
+    if not entry:
+        return None
+    expires,value=entry
+    if expires<=time.monotonic():
+        _PROXY_PLAYLIST_CACHE.pop(key,None)
+        return None
+    return value
+
+def proxy_playlist_cache_set(key,value):
+    if PROXY_PLAYLIST_CACHE_TTL_SECONDS<=0:
+        return
+    current=time.monotonic()
+    for old_key,(expires,_) in list(_PROXY_PLAYLIST_CACHE.items()):
+        if expires<=current:
+            _PROXY_PLAYLIST_CACHE.pop(old_key,None)
+    if len(_PROXY_PLAYLIST_CACHE)>=256:
+        oldest=min(_PROXY_PLAYLIST_CACHE,key=lambda item:_PROXY_PLAYLIST_CACHE[item][0])
+        _PROXY_PLAYLIST_CACHE.pop(oldest,None)
+    _PROXY_PLAYLIST_CACHE[key]=(current+PROXY_PLAYLIST_CACHE_TTL_SECONDS,value)
+
 @app.get("/proxy/{sid}")
 async def proxy(sid:int,u:str,sig:str,exp:int,pl:int=0,request:Request=None):
     s=get_source(sid)
     if not s["enabled"]: raise HTTPException(403,"频道已停用")
+    acquired=False
     try:
+        try:
+            await asyncio.wait_for(PROXY_STREAM_SEMAPHORE.acquire(),timeout=PROXY_ACQUIRE_TIMEOUT_SECONDS)
+            acquired=True
+        except asyncio.TimeoutError:
+            raise HTTPException(429,"代理并发已满，请稍后重试")
         current_time=int(time.time())
         if exp<current_time or exp>current_time+PROXY_URL_TTL_SECONDS+60:
             raise ValueError("代理链接已过期或有效期无效")
@@ -840,9 +890,17 @@ async def proxy(sid:int,u:str,sig:str,exp:int,pl:int=0,request:Request=None):
         expected=hmac.new(proxy_signing_key().encode(),payload.encode(),hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig,expected): raise ValueError("代理签名无效")
         hosts=set(s["allowed_hosts"]); validate_url(target,hosts)
+        headers=headers_for(s)
         is_playlist=bool(pl) or urlparse(target).path.lower().endswith((".m3u8",".m3u"))
         if is_playlist:
-            data,h,final_url,status=await upstream_bytes(target,hosts,headers_for(s))
+            cache_key=(sid,target,tuple(sorted(headers.items())))
+            cached=proxy_playlist_cache_get(cache_key)
+            if cached is None:
+                data,h,final_url,status=await upstream_bytes(target,hosts,headers)
+                if 200<=status<300 and data.lstrip().startswith(b"#EXTM3U"):
+                    proxy_playlist_cache_set(cache_key,(data,h,final_url,status))
+            else:
+                data,h,final_url,status=cached
             txt=data.decode("utf-8-sig",errors="replace")
             if not txt.lstrip().startswith("#EXTM3U"): raise ValueError("上游不是有效的 M3U8")
             rewritten=rewrite_playlist(txt,sid,final_url,hosts)
@@ -853,7 +911,11 @@ async def proxy(sid:int,u:str,sig:str,exp:int,pl:int=0,request:Request=None):
                           (json.dumps(sorted(hosts),ensure_ascii=False),sid))
             return PlainTextResponse(rewritten,
                 media_type="application/vnd.apple.mpegurl",headers={"Cache-Control":"no-store"})
-        return await stream_response(target,hosts,headers_for(s),request.headers.get("range") if request else None)
+        response=await stream_response(target,hosts,headers,
+            request.headers.get("range") if request else None,
+            on_close=PROXY_STREAM_SEMAPHORE.release)
+        acquired=False
+        return response
     except ValueError as e: raise HTTPException(400,str(e))
     except httpx.HTTPStatusError as e:
         status=e.response.status_code
@@ -863,6 +925,9 @@ async def proxy(sid:int,u:str,sig:str,exp:int,pl:int=0,request:Request=None):
                 error_headers[{"accept-ranges":"Accept-Ranges","content-range":"Content-Range","retry-after":"Retry-After"}[name]]=e.response.headers[name]
         raise HTTPException(status_code=status,detail="上游返回 HTTP "+str(status),headers=error_headers)
     except httpx.HTTPError as e: raise HTTPException(502,"上游请求失败："+str(e)[:200])
+    finally:
+        if acquired:
+            PROXY_STREAM_SEMAPHORE.release()
 
 
 @app.post("/api/sources/{sid}/enabled")
