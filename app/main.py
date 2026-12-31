@@ -29,6 +29,7 @@ MAX_BYTES=bounded_env_int("PROXY_PLAYLIST_MAX_BYTES",2*1024*1024,64*1024,16*1024
 PROXY_CONCURRENCY_LIMIT=bounded_env_int("PROXY_CONCURRENCY_LIMIT",20,1,100)
 PROXY_ACQUIRE_TIMEOUT_SECONDS=bounded_env_float("PROXY_ACQUIRE_TIMEOUT_SECONDS",10,1,60)
 PROXY_PLAYLIST_CACHE_TTL_SECONDS=bounded_env_float("PROXY_PLAYLIST_CACHE_TTL_SECONDS",3,0,10)
+MAX_ALLOWED_HOSTS_PER_SOURCE=bounded_env_int("MAX_ALLOWED_HOSTS_PER_SOURCE",32,1,256)
 PROXY_STREAM_SEMAPHORE=asyncio.Semaphore(PROXY_CONCURRENCY_LIMIT)
 _PROXY_PLAYLIST_CACHE={}
 PROXY_URL_TTL_SECONDS=24*60*60
@@ -87,6 +88,16 @@ def public_ip_check(host):
     if any(not ipaddress.ip_address(x).is_global for x in ips):
         raise ValueError("域名解析到非公网地址，已拦截")
 
+def allow_public_host(host,hosts):
+    normalized=(host or "").lower().rstrip(".")
+    if not normalized or normalized in hosts:
+        return normalized
+    if len(hosts)>=MAX_ALLOWED_HOSTS_PER_SOURCE:
+        raise ValueError("频道允许的动态域名数量已达上限")
+    public_ip_check(normalized)
+    hosts.add(normalized)
+    return normalized
+
 def validate_url(url,hosts):
     p=urlparse(url)
     if p.scheme not in ("http","https") or not p.hostname or p.username or p.password:
@@ -100,6 +111,8 @@ def host_set(url,extra=""):
     host=(urlparse(url).hostname or "").lower().rstrip(".")
     hosts={host} if host else set()
     hosts.update(x.strip().lower().rstrip(".") for x in re.split(r"[,，\s]+",extra or "") if x.strip())
+    if len(hosts)>MAX_ALLOWED_HOSTS_PER_SOURCE:
+        raise ValueError("频道允许的域名数量不能超过"+str(MAX_ALLOWED_HOSTS_PER_SOURCE))
     return sorted(hosts)
 
 def admin(authorization,x_admin_token):
@@ -159,9 +172,7 @@ def headers_for(s):
     return h
 async def _fetch_playlist_child(url, hosts, headers):
     host=(urlparse(url).hostname or "").lower().rstrip(".")
-    if host and host not in hosts:
-        public_ip_check(host)
-        hosts.add(host)
+    if host: allow_public_host(host,hosts)
     data,_,final_url,_=await upstream_bytes(url,hosts,headers,limit=MAX_BYTES)
     return data.decode("utf-8-sig",errors="replace"),final_url
 
@@ -195,9 +206,7 @@ async def _probe_media_segment(url, hosts, headers):
             async with httpx.AsyncClient(timeout=httpx.Timeout(cfg["timeout_seconds"]),follow_redirects=False,trust_env=False) as client:
                 for _ in range(5):
                     host=(urlparse(current).hostname or "").lower().rstrip(".")
-                    if host and host not in hosts:
-                        public_ip_check(host)
-                        hosts.add(host)
+                    if host: allow_public_host(host,hosts)
                     validate_url(current,hosts)
                     async with client.stream("GET",current,headers={**headers,"Range":"bytes=0-2047"}) as r:
                         if r.status_code in (301,302,303,307,308):
@@ -244,9 +253,7 @@ async def _probe_hls_segment(source, playlist_text, playlist_url, hosts, headers
     sample_count=min(len(targets),probe_config()["segment_samples"])
     for target in targets[:sample_count]:
         host=(urlparse(target).hostname or "").lower().rstrip(".")
-        if host and host not in hosts:
-            public_ip_check(host)
-            hosts.add(host)
+        if host: allow_public_host(host,hosts)
         await _probe_media_segment(target,hosts,headers)
     return "分片可访问（已抽查"+str(sample_count)+"个）"
 
@@ -327,9 +334,7 @@ def proxy_url(sid,url,playlist=False):
     return "/proxy/"+str(sid)+"?u="+enc(url)+"&sig="+sig+"&exp="+str(exp)+("&pl=1" if is_pl else "")
 def allow_public_url(url,hosts):
     host=(urlparse(url).hostname or "").lower().rstrip(".")
-    if host and host not in hosts:
-        public_ip_check(host)
-        hosts.add(host)
+    if host: allow_public_host(host,hosts)
     return validate_url(url,hosts)
 
 def rewrite_playlist(txt,sid,base,hosts):
